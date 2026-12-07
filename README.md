@@ -1,0 +1,76 @@
+# AI Interview Portal
+
+An AI-assisted interview platform for event setup, candidate resume screening, adaptive interviews, and scored reports. This repository is under active development; the current implementation is the project foundation, not the complete interview workflow.
+
+See the [build plan](./ai_interview_portal_plan.md) for the MVP scope and schedule.
+
+## Stack
+
+- **Web:** React, Vite
+- **API:** FastAPI, SQLAlchemy, Alembic
+- **Database:** PostgreSQL with pgvector
+- **Python environment:** uv
+
+## Run locally
+
+### Docker Compose
+
+Start the web app, API, and database from the repository root:
+
+```bash
+docker compose up --build
+```
+
+Services:
+
+- Web app: <http://localhost:5173>
+- API: <http://localhost:8000>
+- API docs: <http://localhost:8000/docs>
+- Health check: <http://localhost:8000/health>
+- PostgreSQL: `localhost:5432`
+
+Compose applies the initial database migration when starting the API. The local database credentials are for development only.
+
+### Run the API without Docker
+
+From the `server` directory:
+
+```bash
+uv sync --group dev
+uv run uvicorn main:app --reload
+```
+
+The health endpoint is available at <http://localhost:8000/health>. For database-backed development, start a local PostgreSQL instance with the pgvector extension and configure `DATABASE_URL` using [`.env.example`](./.env.example).
+
+### Run the web app without Docker
+
+From the `client` directory:
+
+```bash
+npm ci
+npm run dev
+```
+
+## Tests and checks
+
+Run backend tests from `server`:
+
+```bash
+uv run pytest
+```
+
+Build and lint the frontend from `client`:
+
+```bash
+npm run build
+npm run lint
+```
+
+## Current foundation
+
+- FastAPI application with a health endpoint and local CORS configuration
+- Initial Alembic migration and SQLAlchemy models for organizations, events, candidates, interviews, questions, answers, and LLM usage
+- Dockerfiles and Compose configuration for the web app, API, and PostgreSQL/pgvector
+- GitHub Actions workflow for backend smoke tests and frontend build
+
+Authentication, event and candidate workflows, resume processing, interview sessions, and reports are planned but not implemented yet.
