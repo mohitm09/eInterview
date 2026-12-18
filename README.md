@@ -66,6 +66,16 @@ npm run build
 npm run lint
 ```
 
+## Authentication
+
+- `POST /auth/admin/login` accepts `{ "email": "...", "password": "..." }`
+- `POST /auth/candidate/join` accepts `{ "interview_id": "...", "password": "..." }`
+- Both endpoints return a bearer access token
+- `GET /auth/admin/me` requires an admin token
+- `GET /auth/candidate/me` requires a candidate token
+
+Set `JWT_SECRET` and optionally `JWT_EXPIRATION_MINUTES` before starting the API. The development fallback is not suitable outside local testing.
+
 ## Current foundation
 
 - FastAPI application with a health endpoint and local CORS configuration

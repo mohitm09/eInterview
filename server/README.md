@@ -14,3 +14,5 @@ For backend development without Docker:
 uv sync --group dev
 uv run pytest
 ```
+
+Copy `../.env.example` to `.env` and set `JWT_SECRET` before running authentication endpoints.
