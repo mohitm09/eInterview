@@ -112,5 +112,6 @@ Resumes are limited to 10 MB. The default `LLM_MODE=mock` extracts known technic
 - Initial Alembic migration and SQLAlchemy models for organizations, events, candidates, interviews, questions, answers, and LLM usage
 - Dockerfiles and Compose configuration for the web app, API, and PostgreSQL/pgvector
 - GitHub Actions workflow for backend smoke tests and frontend build
+- Admin React shell for event setup, sub-events, candidate creation, and resume uploads
 
 Authentication, event and candidate workflows, resume processing, interview sessions, and reports are planned but not implemented yet.
