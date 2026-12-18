@@ -20,6 +20,7 @@ from auth import (
 )
 from models import Admin, Candidate, Event, SubEvent
 from resume import extract_resume_text, extract_skills
+from scoring import cosine_similarity, embed_text, resume_score
 from sqlalchemy.orm import Session
 
 app = FastAPI(title="AI Interview Portal", version="0.1.0")
@@ -181,6 +182,10 @@ class ResumeUploadResponse(BaseModel):
     status: str
 
 
+class RankedCandidateResponse(CandidateResponse):
+    sub_event_title: str | None = None
+
+
 def get_admin(db: Session, principal: Principal) -> Admin:
     admin = db.scalar(select(Admin).where(Admin.id == int(principal.subject)))
     if admin is None:
@@ -286,7 +291,13 @@ def create_sub_event(
 ):
     admin = get_admin(db, principal)
     get_org_event(db, event_id, admin)
-    sub_event = SubEvent(event_id=event_id, **payload.model_dump())
+    sub_event = SubEvent(
+        event_id=event_id,
+        jd_embedding=embed_text(
+            f"{payload.title} {payload.job_description}"
+        ),
+        **payload.model_dump(),
+    )
     db.add(sub_event)
     db.commit()
     db.refresh(sub_event)
@@ -312,6 +323,9 @@ def update_sub_event(
     sub_event = get_org_sub_event(db, sub_event_id, admin)
     for field, value in payload.model_dump(exclude_unset=True).items():
         setattr(sub_event, field, value)
+    sub_event.jd_embedding = embed_text(
+        f"{sub_event.title} {sub_event.job_description}"
+    )
     db.commit()
     db.refresh(sub_event)
     return sub_event
@@ -402,6 +416,60 @@ def list_candidates(
     return candidates
 
 
+@app.get("/events/{event_id}/candidates/ranking", response_model=list[RankedCandidateResponse])
+def rank_candidates(
+    event_id: int,
+    sub_event_id: int | None = None,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_admin),
+):
+    admin = get_admin(db, principal)
+    get_org_event(db, event_id, admin)
+
+    statement = select(Candidate).where(Candidate.event_id == event_id)
+    if sub_event_id is not None:
+        sub_event = get_org_sub_event(db, sub_event_id, admin)
+        if sub_event.event_id != event_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Sub-event does not belong to this event",
+            )
+        statement = statement.where(Candidate.sub_event_id == sub_event_id)
+
+    candidates = db.scalars(statement).all()
+    ranked = []
+    for candidate in candidates:
+        sub_event_title = None
+        if candidate.sub_event_id is not None:
+            sub_event = db.get(SubEvent, candidate.sub_event_id)
+            sub_event_title = sub_event.title if sub_event is not None else None
+        ranked.append(
+            RankedCandidateResponse(
+                id=candidate.id,
+                event_id=candidate.event_id,
+                sub_event_id=candidate.sub_event_id,
+                name=candidate.name,
+                email=candidate.email,
+                phone=candidate.phone,
+                interview_id=candidate.interview_id,
+                resume_path=candidate.resume_path,
+                skills=candidate.skills,
+                resume_score=candidate.resume_score,
+                status=candidate.status,
+                sub_event_title=sub_event_title,
+            )
+        )
+    return sorted(
+        ranked,
+        key=lambda candidate: (
+            candidate.resume_score is not None,
+            candidate.resume_score or 0.0,
+            candidate.name.lower(),
+        ),
+        reverse=True,
+    )
+
+
 @app.get("/candidates/{candidate_id}", response_model=CandidateResponse)
 def get_candidate(
     candidate_id: int,
@@ -455,6 +523,27 @@ async def upload_candidate_resume(
     candidate.resume_path = str(stored_path).replace("\\", "/")
     candidate.skills = sorted(set(extracted.skills), key=str.casefold)
     candidate.status = "resume_processed"
+
+    sub_events = db.scalars(
+        select(SubEvent).where(SubEvent.event_id == candidate.event_id)
+    ).all()
+    skill_embedding = embed_text(" ".join(candidate.skills))
+    best_sub_event = None
+    best_score = -1.0
+    for sub_event in sub_events:
+        jd_embedding = sub_event.jd_embedding or embed_text(
+            f"{sub_event.title} {sub_event.job_description}"
+        )
+        score = cosine_similarity(skill_embedding, list(jd_embedding))
+        if score > best_score:
+            best_sub_event = sub_event
+            best_score = score
+    if best_sub_event is not None:
+        candidate.sub_event_id = best_sub_event.id
+        candidate.resume_score = resume_score(
+            candidate.skills,
+            f"{best_sub_event.title} {best_sub_event.job_description}",
+        )
     db.commit()
     db.refresh(candidate)
 

@@ -98,6 +98,14 @@ multipart/form-data field: resume
 
 Resumes are limited to 10 MB. The default `LLM_MODE=mock` extracts known technical skills locally. Set `LLM_MODE=litellm`, `LITELLM_URL`, and optionally `LLM_MODEL` and `LLM_API_KEY` for structured OpenAI-compatible skill extraction.
 
+## Resume scoring
+
+- Sub-event job descriptions are embedded automatically when created or updated.
+- Resume skills are embedded in mock mode using a deterministic 384-dimensional local representation.
+- The upload flow maps candidates to the closest sub-event and stores a 0–100 resume score.
+- `GET /events/{event_id}/candidates/ranking` returns candidates highest score first.
+- Optional `sub_event_id` filtering is supported on the ranking endpoint.
+
 ## Current foundation
 
 - FastAPI application with a health endpoint and local CORS configuration
