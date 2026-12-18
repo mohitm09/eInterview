@@ -87,6 +87,17 @@ Set `JWT_SECRET` and optionally `JWT_EXPIRATION_MINUTES` before starting the API
 
 All routes require an admin bearer token. Event and sub-event records are scoped to the authenticated admin's organization. Candidate creation generates an interview ID when one isn't supplied and returns the candidate password so an administrator can provide it to the candidate.
 
+## Resume processing
+
+Admins can upload PDF or DOCX resumes:
+
+```text
+POST /candidates/{candidate_id}/resume
+multipart/form-data field: resume
+```
+
+Resumes are limited to 10 MB. The default `LLM_MODE=mock` extracts known technical skills locally. Set `LLM_MODE=litellm`, `LITELLM_URL`, and optionally `LLM_MODEL` and `LLM_API_KEY` for structured OpenAI-compatible skill extraction.
+
 ## Current foundation
 
 - FastAPI application with a health endpoint and local CORS configuration

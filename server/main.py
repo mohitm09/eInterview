@@ -1,6 +1,8 @@
 from datetime import datetime
+import os
+from pathlib import Path
 from secrets import token_hex
-from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, File, HTTPException, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, EmailStr
 from sqlalchemy import select
@@ -17,6 +19,7 @@ from auth import (
     verify_password,
 )
 from models import Admin, Candidate, Event, SubEvent
+from resume import extract_resume_text, extract_skills
 from sqlalchemy.orm import Session
 
 app = FastAPI(title="AI Interview Portal", version="0.1.0")
@@ -169,6 +172,13 @@ class CandidateResponse(BaseModel):
 
 class CandidateCreateResponse(CandidateResponse):
     password: str
+
+
+class ResumeUploadResponse(BaseModel):
+    candidate_id: int
+    skills: list[str]
+    resume_path: str
+    status: str
 
 
 def get_admin(db: Session, principal: Principal) -> Admin:
@@ -404,3 +414,53 @@ def get_candidate(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Candidate not found")
     get_org_event(db, candidate.event_id, admin)
     return candidate
+
+
+@app.post("/candidates/{candidate_id}/resume", response_model=ResumeUploadResponse)
+async def upload_candidate_resume(
+    candidate_id: int,
+    resume: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_admin),
+):
+    admin = get_admin(db, principal)
+    candidate = db.get(Candidate, candidate_id)
+    if candidate is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Candidate not found")
+    get_org_event(db, candidate.event_id, admin)
+
+    if resume.filename is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Resume filename is required")
+
+    content = await resume.read()
+    if len(content) == 0:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Resume file is empty")
+    if len(content) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail="Resume exceeds 10 MB")
+
+    try:
+        text = extract_resume_text(resume.filename, content)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    extracted = extract_skills(text)
+
+    storage_root = Path(os.getenv("RESUME_STORAGE_DIR", "storage/resumes"))
+    storage_root.mkdir(parents=True, exist_ok=True)
+    suffix = Path(resume.filename).suffix.lower()
+    stored_name = f"{candidate_id}_{token_hex(8)}{suffix}"
+    stored_path = storage_root / stored_name
+    stored_path.write_bytes(content)
+
+    candidate.resume_path = str(stored_path).replace("\\", "/")
+    candidate.skills = sorted(set(extracted.skills), key=str.casefold)
+    candidate.status = "resume_processed"
+    db.commit()
+    db.refresh(candidate)
+
+    return ResumeUploadResponse(
+        candidate_id=candidate.id,
+        skills=candidate.skills,
+        resume_path=candidate.resume_path,
+        status=candidate.status,
+    )
