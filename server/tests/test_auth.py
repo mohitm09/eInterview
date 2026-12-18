@@ -28,6 +28,7 @@ client = TestClient(app)
 
 
 def setup_function():
+    app.dependency_overrides[get_db] = override_db
     with Session(engine) as db:
         for table in reversed(Base.metadata.sorted_tables):
             db.execute(table.delete())

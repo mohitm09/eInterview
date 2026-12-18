@@ -1,5 +1,8 @@
+from datetime import datetime
+from secrets import token_hex
 from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, ConfigDict, EmailStr
 from sqlalchemy import select
 
 from auth import (
@@ -9,10 +12,11 @@ from auth import (
     TokenResponse,
     create_access_token,
     get_db,
+    hash_password,
     require_principal,
     verify_password,
 )
-from models import Admin, Candidate
+from models import Admin, Candidate, Event, SubEvent
 from sqlalchemy.orm import Session
 
 app = FastAPI(title="AI Interview Portal", version="0.1.0")
@@ -87,3 +91,316 @@ def admin_me(principal: Principal = Depends(require_admin)):
 @app.get("/auth/candidate/me")
 def candidate_me(principal: Principal = Depends(require_candidate)):
     return {"id": principal.subject, "role": principal.role}
+
+
+class EventCreate(BaseModel):
+    name: str
+    start_at: datetime | None = None
+    end_at: datetime | None = None
+
+
+class EventUpdate(BaseModel):
+    name: str | None = None
+    start_at: datetime | None = None
+    end_at: datetime | None = None
+
+
+class EventResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    name: str
+    start_at: datetime | None = None
+    end_at: datetime | None = None
+
+
+class SubEventCreate(BaseModel):
+    title: str
+    job_description: str
+    start_at: datetime | None = None
+    end_at: datetime | None = None
+    locked: bool = False
+
+
+class SubEventUpdate(BaseModel):
+    title: str | None = None
+    job_description: str | None = None
+    start_at: datetime | None = None
+    end_at: datetime | None = None
+    locked: bool | None = None
+
+
+class SubEventResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    event_id: int
+    title: str
+    job_description: str
+    start_at: datetime | None = None
+    end_at: datetime | None = None
+    locked: bool
+
+
+class CandidateCreate(BaseModel):
+    sub_event_id: int | None = None
+    name: str
+    email: EmailStr
+    phone: str | None = None
+    password: str
+    interview_id: str | None = None
+
+
+class CandidateResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    event_id: int
+    sub_event_id: int | None = None
+    name: str
+    email: str
+    phone: str | None = None
+    interview_id: str
+    resume_path: str | None = None
+    skills: list[str]
+    resume_score: float | None = None
+    status: str
+
+
+class CandidateCreateResponse(CandidateResponse):
+    password: str
+
+
+def get_admin(db: Session, principal: Principal) -> Admin:
+    admin = db.scalar(select(Admin).where(Admin.id == int(principal.subject)))
+    if admin is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Admin not found")
+    return admin
+
+
+def get_org_event(db: Session, event_id: int, admin: Admin) -> Event:
+    event = db.scalar(
+        select(Event).where(Event.id == event_id, Event.org_id == admin.org_id)
+    )
+    if event is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
+    return event
+
+
+@app.get("/events", response_model=list[EventResponse])
+def list_events(
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_admin),
+):
+    admin = get_admin(db, principal)
+    events = db.scalars(select(Event).where(Event.org_id == admin.org_id)).all()
+    return events
+
+
+@app.post("/events", response_model=EventResponse, status_code=status.HTTP_201_CREATED)
+def create_event(
+    payload: EventCreate,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_admin),
+):
+    admin = get_admin(db, principal)
+    event = Event(org_id=admin.org_id, **payload.model_dump())
+    db.add(event)
+    db.commit()
+    db.refresh(event)
+    return event
+
+
+@app.get("/events/{event_id}", response_model=EventResponse)
+def get_event(
+    event_id: int,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_admin),
+):
+    admin = get_admin(db, principal)
+    return get_org_event(db, event_id, admin)
+
+
+@app.put("/events/{event_id}", response_model=EventResponse)
+def update_event(
+    event_id: int,
+    payload: EventUpdate,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_admin),
+):
+    admin = get_admin(db, principal)
+    event = get_org_event(db, event_id, admin)
+    for field, value in payload.model_dump(exclude_unset=True).items():
+        setattr(event, field, value)
+    db.commit()
+    db.refresh(event)
+    return event
+
+
+@app.delete("/events/{event_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_event(
+    event_id: int,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_admin),
+):
+    admin = get_admin(db, principal)
+    event = get_org_event(db, event_id, admin)
+    db.delete(event)
+    db.commit()
+
+
+@app.get("/events/{event_id}/sub-events", response_model=list[SubEventResponse])
+def list_sub_events(
+    event_id: int,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_admin),
+):
+    admin = get_admin(db, principal)
+    get_org_event(db, event_id, admin)
+    sub_events = db.scalars(
+        select(SubEvent).where(SubEvent.event_id == event_id)
+    ).all()
+    return sub_events
+
+
+@app.post(
+    "/events/{event_id}/sub-events",
+    response_model=SubEventResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_sub_event(
+    event_id: int,
+    payload: SubEventCreate,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_admin),
+):
+    admin = get_admin(db, principal)
+    get_org_event(db, event_id, admin)
+    sub_event = SubEvent(event_id=event_id, **payload.model_dump())
+    db.add(sub_event)
+    db.commit()
+    db.refresh(sub_event)
+    return sub_event
+
+
+def get_org_sub_event(db: Session, sub_event_id: int, admin: Admin) -> SubEvent:
+    sub_event = db.get(SubEvent, sub_event_id)
+    if sub_event is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Sub-event not found")
+    get_org_event(db, sub_event.event_id, admin)
+    return sub_event
+
+
+@app.put("/sub-events/{sub_event_id}", response_model=SubEventResponse)
+def update_sub_event(
+    sub_event_id: int,
+    payload: SubEventUpdate,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_admin),
+):
+    admin = get_admin(db, principal)
+    sub_event = get_org_sub_event(db, sub_event_id, admin)
+    for field, value in payload.model_dump(exclude_unset=True).items():
+        setattr(sub_event, field, value)
+    db.commit()
+    db.refresh(sub_event)
+    return sub_event
+
+
+@app.delete("/sub-events/{sub_event_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_sub_event(
+    sub_event_id: int,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_admin),
+):
+    admin = get_admin(db, principal)
+    sub_event = get_org_sub_event(db, sub_event_id, admin)
+    db.delete(sub_event)
+    db.commit()
+
+
+@app.post(
+    "/events/{event_id}/candidates",
+    response_model=CandidateCreateResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_candidate(
+    event_id: int,
+    payload: CandidateCreate,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_admin),
+):
+    admin = get_admin(db, principal)
+    get_org_event(db, event_id, admin)
+
+    if payload.sub_event_id is not None:
+        sub_event = get_org_sub_event(db, payload.sub_event_id, admin)
+        if sub_event.event_id != event_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Sub-event does not belong to this event",
+            )
+
+    interview_id = payload.interview_id or f"INT-{token_hex(5).upper()}"
+    if db.scalar(
+        select(Candidate).where(Candidate.interview_id == interview_id)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Interview ID already exists",
+        )
+
+    candidate = Candidate(
+        event_id=event_id,
+        sub_event_id=payload.sub_event_id,
+        name=payload.name,
+        email=str(payload.email),
+        phone=payload.phone,
+        interview_id=interview_id,
+        password_hash=hash_password(payload.password),
+    )
+    db.add(candidate)
+    db.commit()
+    db.refresh(candidate)
+    return CandidateCreateResponse(
+        id=candidate.id,
+        event_id=candidate.event_id,
+        sub_event_id=candidate.sub_event_id,
+        name=candidate.name,
+        email=candidate.email,
+        phone=candidate.phone,
+        interview_id=candidate.interview_id,
+        resume_path=candidate.resume_path,
+        skills=candidate.skills,
+        resume_score=candidate.resume_score,
+        status=candidate.status,
+        password=payload.password,
+    )
+
+
+@app.get("/events/{event_id}/candidates", response_model=list[CandidateResponse])
+def list_candidates(
+    event_id: int,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_admin),
+):
+    admin = get_admin(db, principal)
+    get_org_event(db, event_id, admin)
+    candidates = db.scalars(
+        select(Candidate).where(Candidate.event_id == event_id)
+    ).all()
+    return candidates
+
+
+@app.get("/candidates/{candidate_id}", response_model=CandidateResponse)
+def get_candidate(
+    candidate_id: int,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_admin),
+):
+    admin = get_admin(db, principal)
+    candidate = db.get(Candidate, candidate_id)
+    if candidate is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Candidate not found")
+    get_org_event(db, candidate.event_id, admin)
+    return candidate

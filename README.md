@@ -76,6 +76,17 @@ npm run lint
 
 Set `JWT_SECRET` and optionally `JWT_EXPIRATION_MINUTES` before starting the API. The development fallback is not suitable outside local testing.
 
+## Event and candidate CRUD
+
+- `GET/POST /events`
+- `GET/PUT/DELETE /events/{event_id}`
+- `GET/POST /events/{event_id}/sub-events`
+- `PUT/DELETE /sub-events/{sub_event_id}`
+- `POST/GET /events/{event_id}/candidates`
+- `GET /candidates/{candidate_id}`
+
+All routes require an admin bearer token. Event and sub-event records are scoped to the authenticated admin's organization. Candidate creation generates an interview ID when one isn't supplied and returns the candidate password so an administrator can provide it to the candidate.
+
 ## Current foundation
 
 - FastAPI application with a health endpoint and local CORS configuration

@@ -1,0 +1,188 @@
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
+
+from fastapi.testclient import TestClient
+
+import models
+from auth import get_db, hash_password
+from database import Base
+from main import app
+
+
+engine = create_engine(
+    "sqlite://",
+    connect_args={"check_same_thread": False},
+    poolclass=StaticPool,
+)
+Base.metadata.create_all(engine)
+
+
+def override_db():
+    with Session(engine) as db:
+        yield db
+
+
+app.dependency_overrides[get_db] = override_db
+client = TestClient(app)
+
+
+def setup_function():
+    app.dependency_overrides[get_db] = override_db
+    with Session(engine) as db:
+        for table in reversed(Base.metadata.sorted_tables):
+            db.execute(table.delete())
+
+        organization = models.Organization(name="Test Organization")
+        db.add(organization)
+        db.flush()
+
+        admin = models.Admin(
+            org_id=organization.id,
+            email="admin@example.com",
+            password_hash=hash_password("admin-password"),
+        )
+        db.add(admin)
+        db.commit()
+
+
+def admin_headers():
+    response = client.post(
+        "/auth/admin/login",
+        json={"email": "admin@example.com", "password": "admin-password"},
+    )
+    assert response.status_code == 200
+    return {"Authorization": f"Bearer {response.json()['access_token']}"}
+
+
+def test_event_crud():
+    headers = admin_headers()
+
+    created = client.post(
+        "/events",
+        json={"name": "Engineering Hiring"},
+        headers=headers,
+    )
+    assert created.status_code == 201
+    event_id = created.json()["id"]
+
+    listing = client.get("/events", headers=headers)
+    assert listing.status_code == 200
+    assert listing.json()[0]["name"] == "Engineering Hiring"
+
+    updated = client.put(
+        f"/events/{event_id}",
+        json={"name": "Engineering Hiring 2026"},
+        headers=headers,
+    )
+    assert updated.status_code == 200
+    assert updated.json()["name"] == "Engineering Hiring 2026"
+
+    deleted = client.delete(f"/events/{event_id}", headers=headers)
+    assert deleted.status_code == 204
+    assert client.get(f"/events/{event_id}", headers=headers).status_code == 404
+
+
+def test_sub_event_crud():
+    headers = admin_headers()
+    event = client.post("/events", json={"name": "Platform Event"}, headers=headers)
+    event_id = event.json()["id"]
+
+    created = client.post(
+        f"/events/{event_id}/sub-events",
+        json={
+            "title": "Backend Engineer",
+            "job_description": "Build and maintain APIs",
+        },
+        headers=headers,
+    )
+    assert created.status_code == 201
+    sub_event_id = created.json()["id"]
+
+    listing = client.get(f"/events/{event_id}/sub-events", headers=headers)
+    assert listing.status_code == 200
+    assert listing.json()[0]["title"] == "Backend Engineer"
+
+    updated = client.put(
+        f"/sub-events/{sub_event_id}",
+        json={"locked": True},
+        headers=headers,
+    )
+    assert updated.status_code == 200
+    assert updated.json()["locked"] is True
+
+    deleted = client.delete(f"/sub-events/{sub_event_id}", headers=headers)
+    assert deleted.status_code == 204
+
+
+def test_candidate_create_list_and_get():
+    headers = admin_headers()
+    event = client.post("/events", json={"name": "Hiring Event"}, headers=headers)
+    event_id = event.json()["id"]
+    sub_event = client.post(
+        f"/events/{event_id}/sub-events",
+        json={"title": "Python Engineer", "job_description": "Python APIs"},
+        headers=headers,
+    )
+    sub_event_id = sub_event.json()["id"]
+
+    created = client.post(
+        f"/events/{event_id}/candidates",
+        json={
+            "sub_event_id": sub_event_id,
+            "name": "Ada Lovelace",
+            "email": "ada@example.com",
+            "phone": "1234567890",
+            "password": "candidate-password",
+        },
+        headers=headers,
+    )
+    assert created.status_code == 201
+    candidate = created.json()
+    assert candidate["email"] == "ada@example.com"
+    assert candidate["interview_id"].startswith("INT-")
+    assert candidate["password"] == "candidate-password"
+
+    listing = client.get(f"/events/{event_id}/candidates", headers=headers)
+    assert listing.status_code == 200
+    assert listing.json()[0]["name"] == "Ada Lovelace"
+
+    detail = client.get(f"/candidates/{candidate['id']}", headers=headers)
+    assert detail.status_code == 200
+    assert detail.json()["status"] == "pending"
+
+
+def test_crud_routes_require_admin_token():
+    no_token = client.get("/events")
+    assert no_token.status_code == 401
+
+    bad_token = client.get(
+        "/events",
+        headers={"Authorization": "Bearer invalid.token.value"},
+    )
+    assert bad_token.status_code == 401
+
+
+def test_candidate_rejects_sub_event_from_another_event():
+    headers = admin_headers()
+    first_event = client.post("/events", json={"name": "First"}, headers=headers)
+    second_event = client.post("/events", json={"name": "Second"}, headers=headers)
+    first_id = first_event.json()["id"]
+    second_id = second_event.json()["id"]
+    sub_event = client.post(
+        f"/events/{first_id}/sub-events",
+        json={"title": "Role", "job_description": "Description"},
+        headers=headers,
+    )
+
+    created = client.post(
+        f"/events/{second_id}/candidates",
+        json={
+            "sub_event_id": sub_event.json()["id"],
+            "name": "Candidate",
+            "email": "candidate@example.com",
+            "password": "password",
+        },
+        headers=headers,
+    )
+    assert created.status_code == 400
