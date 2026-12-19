@@ -57,14 +57,21 @@ def setup_function():
         db.flush()
 
         candidate = models.Candidate(
-            event_id=event.id,
-            sub_event_id=sub_event.id,
+            org_id=organization.id,
             name="Test Candidate",
             email="candidate@example.com",
-            interview_id="INT-100",
             password_hash=hash_password("candidate-password"),
         )
         db.add(candidate)
+        db.flush()
+
+        assignment = models.CandidateAssignment(
+            candidate_id=candidate.id,
+            event_id=event.id,
+            sub_event_id=sub_event.id,
+            interview_id="INT-100",
+        )
+        db.add(assignment)
         db.commit()
 
 

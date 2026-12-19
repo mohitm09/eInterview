@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 import httpx
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from auth import (
     AdminLoginRequest,
@@ -19,7 +20,7 @@ from auth import (
     require_principal,
     verify_password,
 )
-from models import Admin, Candidate, Event, SubEvent
+from models import Admin, Candidate, CandidateAssignment, Event, SubEvent
 from resume import extract_resume_text, extract_skills
 from scoring import cosine_similarity, embed_text, resume_score
 from sqlalchemy.orm import Session
@@ -55,18 +56,19 @@ def admin_login(payload: AdminLoginRequest, db: Session = Depends(get_db)):
 
 @app.post("/auth/candidate/join", response_model=TokenResponse)
 def candidate_join(payload: CandidateJoinRequest, db: Session = Depends(get_db)):
-    candidate = db.scalar(
-        select(Candidate).where(Candidate.interview_id == payload.interview_id)
+    assignment = db.scalar(
+        select(CandidateAssignment).where(
+            CandidateAssignment.interview_id == payload.interview_id
+        )
     )
-    if candidate is None or not verify_password(
-        payload.password, candidate.password_hash
-    ):
+    candidate = db.get(Candidate, assignment.candidate_id) if assignment else None
+    if candidate is None or not verify_password(payload.password, candidate.password_hash):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid interview ID or password",
         )
     return TokenResponse(
-        access_token=create_access_token(str(candidate.id), "candidate")
+        access_token=create_access_token(str(assignment.id), "candidate")
     )
 
 
@@ -148,11 +150,12 @@ class SubEventResponse(BaseModel):
 
 
 class CandidateCreate(BaseModel):
+    candidate_id: int | None = None
     sub_event_id: int | None = None
-    name: str
-    email: EmailStr
+    name: str | None = None
+    email: EmailStr | None = None
     phone: str | None = None
-    password: str
+    password: str | None = None
     interview_id: str | None = None
 
 
@@ -168,6 +171,7 @@ class CandidateResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
+    candidate_id: int
     event_id: int
     sub_event_id: int | None = None
     name: str
@@ -180,12 +184,18 @@ class CandidateResponse(BaseModel):
     status: str
 
 
-class CandidateCreateResponse(CandidateResponse):
-    password: str
+class CandidateDirectoryResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    name: str
+    email: str
+    phone: str | None = None
 
 
 class ResumeUploadResponse(BaseModel):
     candidate_id: int
+    assignment_id: int
     skills: list[str]
     resume_path: str
     status: str
@@ -209,6 +219,53 @@ def get_org_event(db: Session, event_id: int, admin: Admin) -> Event:
     if event is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
     return event
+
+
+def get_org_candidate(db: Session, candidate_id: int, admin: Admin) -> Candidate:
+    candidate = db.scalar(
+        select(Candidate).where(
+            Candidate.id == candidate_id,
+            Candidate.org_id == admin.org_id,
+        )
+    )
+    if candidate is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Candidate not found")
+    return candidate
+
+
+def get_org_candidate_assignment(
+    db: Session,
+    assignment_id: int,
+    admin: Admin,
+) -> CandidateAssignment:
+    assignment = db.get(CandidateAssignment, assignment_id)
+    if assignment is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Candidate assignment not found",
+        )
+    get_org_event(db, assignment.event_id, admin)
+    return assignment
+
+
+def candidate_assignment_response(
+    assignment: CandidateAssignment,
+    candidate: Candidate,
+) -> CandidateResponse:
+    return CandidateResponse(
+        id=assignment.id,
+        candidate_id=candidate.id,
+        event_id=assignment.event_id,
+        sub_event_id=assignment.sub_event_id,
+        name=candidate.name,
+        email=candidate.email,
+        phone=candidate.phone,
+        interview_id=assignment.interview_id,
+        resume_path=assignment.resume_path,
+        skills=assignment.skills,
+        resume_score=assignment.resume_score,
+        status=assignment.status,
+    )
 
 
 @app.get("/events", response_model=list[EventResponse])
@@ -354,7 +411,7 @@ def delete_sub_event(
 
 @app.post(
     "/events/{event_id}/candidates",
-    response_model=CandidateCreateResponse,
+    response_model=CandidateResponse,
     status_code=status.HTTP_201_CREATED,
 )
 def create_candidate(
@@ -366,6 +423,35 @@ def create_candidate(
     admin = get_admin(db, principal)
     get_org_event(db, event_id, admin)
 
+    if payload.candidate_id is not None:
+        candidate = get_org_candidate(db, payload.candidate_id, admin)
+    else:
+        if not payload.name or payload.email is None or not payload.password:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Name, email, and password are required for a new candidate",
+            )
+        email = str(payload.email).casefold()
+        if db.scalar(
+            select(Candidate).where(
+                Candidate.org_id == admin.org_id,
+                Candidate.email == email,
+            )
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="A candidate with this email already exists. Select the existing candidate.",
+            )
+        candidate = Candidate(
+            org_id=admin.org_id,
+            name=payload.name,
+            email=email,
+            phone=payload.phone,
+            password_hash=hash_password(payload.password),
+        )
+        db.add(candidate)
+        db.flush()
+
     if payload.sub_event_id is not None:
         sub_event = get_org_sub_event(db, payload.sub_event_id, admin)
         if sub_event.event_id != event_id:
@@ -374,41 +460,48 @@ def create_candidate(
                 detail="Sub-event does not belong to this event",
             )
 
-    interview_id = payload.interview_id or f"INT-{token_hex(5).upper()}"
     if db.scalar(
-        select(Candidate).where(Candidate.interview_id == interview_id)
+        select(CandidateAssignment).where(
+            CandidateAssignment.event_id == event_id,
+            CandidateAssignment.candidate_id == candidate.id,
+        )
     ):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Interview ID already exists",
+            detail="Candidate is already assigned to this event",
         )
 
-    candidate = Candidate(
+    interview_id = payload.interview_id or f"INT-{token_hex(5).upper()}"
+    assignment = CandidateAssignment(
+        candidate_id=candidate.id,
         event_id=event_id,
         sub_event_id=payload.sub_event_id,
-        name=payload.name,
-        email=str(payload.email),
-        phone=payload.phone,
         interview_id=interview_id,
-        password_hash=hash_password(payload.password),
     )
-    db.add(candidate)
-    db.commit()
-    db.refresh(candidate)
-    return CandidateCreateResponse(
-        id=candidate.id,
-        event_id=candidate.event_id,
-        sub_event_id=candidate.sub_event_id,
-        name=candidate.name,
-        email=candidate.email,
-        phone=candidate.phone,
-        interview_id=candidate.interview_id,
-        resume_path=candidate.resume_path,
-        skills=candidate.skills,
-        resume_score=candidate.resume_score,
-        status=candidate.status,
-        password=payload.password,
-    )
+    db.add(assignment)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Candidate assignment or interview ID already exists",
+        ) from exc
+    db.refresh(assignment)
+    return candidate_assignment_response(assignment, candidate)
+
+
+@app.get("/candidates", response_model=list[CandidateDirectoryResponse])
+def list_candidate_directory(
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_admin),
+):
+    admin = get_admin(db, principal)
+    return db.scalars(
+        select(Candidate)
+        .where(Candidate.org_id == admin.org_id)
+        .order_by(Candidate.name, Candidate.email)
+    ).all()
 
 
 @app.get("/events/{event_id}/candidates", response_model=list[CandidateResponse])
@@ -419,10 +512,15 @@ def list_candidates(
 ):
     admin = get_admin(db, principal)
     get_org_event(db, event_id, admin)
-    candidates = db.scalars(
-        select(Candidate).where(Candidate.event_id == event_id)
+    assignments = db.execute(
+        select(CandidateAssignment, Candidate)
+        .join(Candidate, Candidate.id == CandidateAssignment.candidate_id)
+        .where(CandidateAssignment.event_id == event_id)
     ).all()
-    return candidates
+    return [
+        candidate_assignment_response(assignment, candidate)
+        for assignment, candidate in assignments
+    ]
 
 
 @app.get("/events/{event_id}/candidates/ranking", response_model=list[RankedCandidateResponse])
@@ -435,7 +533,11 @@ def rank_candidates(
     admin = get_admin(db, principal)
     get_org_event(db, event_id, admin)
 
-    statement = select(Candidate).where(Candidate.event_id == event_id)
+    statement = (
+        select(CandidateAssignment, Candidate)
+        .join(Candidate, Candidate.id == CandidateAssignment.candidate_id)
+        .where(CandidateAssignment.event_id == event_id)
+    )
     if sub_event_id is not None:
         sub_event = get_org_sub_event(db, sub_event_id, admin)
         if sub_event.event_id != event_id:
@@ -443,28 +545,20 @@ def rank_candidates(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Sub-event does not belong to this event",
             )
-        statement = statement.where(Candidate.sub_event_id == sub_event_id)
+        statement = statement.where(
+            CandidateAssignment.sub_event_id == sub_event_id
+        )
 
-    candidates = db.scalars(statement).all()
+    candidates = db.execute(statement).all()
     ranked = []
-    for candidate in candidates:
+    for assignment, candidate in candidates:
         sub_event_title = None
-        if candidate.sub_event_id is not None:
-            sub_event = db.get(SubEvent, candidate.sub_event_id)
+        if assignment.sub_event_id is not None:
+            sub_event = db.get(SubEvent, assignment.sub_event_id)
             sub_event_title = sub_event.title if sub_event is not None else None
         ranked.append(
             RankedCandidateResponse(
-                id=candidate.id,
-                event_id=candidate.event_id,
-                sub_event_id=candidate.sub_event_id,
-                name=candidate.name,
-                email=candidate.email,
-                phone=candidate.phone,
-                interview_id=candidate.interview_id,
-                resume_path=candidate.resume_path,
-                skills=candidate.skills,
-                resume_score=candidate.resume_score,
-                status=candidate.status,
+                **candidate_assignment_response(assignment, candidate).model_dump(),
                 sub_event_title=sub_event_title,
             )
         )
@@ -479,43 +573,41 @@ def rank_candidates(
     )
 
 
-@app.get("/candidates/{candidate_id}", response_model=CandidateResponse)
+@app.get("/candidates/{assignment_id}", response_model=CandidateResponse)
 def get_candidate(
-    candidate_id: int,
+    assignment_id: int,
     db: Session = Depends(get_db),
     principal: Principal = Depends(require_admin),
 ):
     admin = get_admin(db, principal)
-    candidate = db.get(Candidate, candidate_id)
-    if candidate is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Candidate not found")
-    get_org_event(db, candidate.event_id, admin)
-    return candidate
+    assignment = get_org_candidate_assignment(db, assignment_id, admin)
+    candidate = get_org_candidate(db, assignment.candidate_id, admin)
+    return candidate_assignment_response(assignment, candidate)
 
 
-@app.put("/candidates/{candidate_id}", response_model=CandidateResponse)
+@app.put("/candidates/{assignment_id}", response_model=CandidateResponse)
 def update_candidate(
-    candidate_id: int,
+    assignment_id: int,
     payload: CandidateUpdate,
     db: Session = Depends(get_db),
     principal: Principal = Depends(require_admin),
 ):
     admin = get_admin(db, principal)
-    candidate = db.get(Candidate, candidate_id)
-    if candidate is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Candidate not found")
-    get_org_event(db, candidate.event_id, admin)
+    assignment = get_org_candidate_assignment(db, assignment_id, admin)
+    candidate = get_org_candidate(db, assignment.candidate_id, admin)
 
     changes = payload.model_dump(exclude_unset=True)
-    if changes.get("name", candidate.name) is None or changes.get("email", candidate.email) is None:
+    if not changes.get("name", candidate.name) or not changes.get(
+        "email", candidate.email
+    ):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Candidate name and email cannot be empty",
         )
-    sub_event_id = changes.get("sub_event_id", candidate.sub_event_id)
+    sub_event_id = changes.pop("sub_event_id", assignment.sub_event_id)
     if sub_event_id is not None:
         sub_event = get_org_sub_event(db, sub_event_id, admin)
-        if sub_event.event_id != candidate.event_id:
+        if sub_event.event_id != assignment.event_id:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Sub-event does not belong to this event",
@@ -525,42 +617,58 @@ def update_candidate(
     if password is not None:
         candidate.password_hash = hash_password(password)
     if "email" in changes and changes["email"] is not None:
-        changes["email"] = str(changes["email"])
+        changes["email"] = str(changes["email"]).casefold()
+        duplicate = db.scalar(
+            select(Candidate).where(
+                Candidate.org_id == admin.org_id,
+                Candidate.email == changes["email"],
+                Candidate.id != candidate.id,
+            )
+        )
+        if duplicate:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="A candidate with this email already exists",
+            )
     for field, value in changes.items():
         setattr(candidate, field, value)
+    assignment.sub_event_id = sub_event_id
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A candidate with this email already exists",
+        ) from exc
     db.refresh(candidate)
-    return candidate
+    db.refresh(assignment)
+    return candidate_assignment_response(assignment, candidate)
 
 
-@app.delete("/candidates/{candidate_id}", status_code=status.HTTP_204_NO_CONTENT)
+@app.delete("/candidates/{assignment_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_candidate(
-    candidate_id: int,
+    assignment_id: int,
     db: Session = Depends(get_db),
     principal: Principal = Depends(require_admin),
 ):
     admin = get_admin(db, principal)
-    candidate = db.get(Candidate, candidate_id)
-    if candidate is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Candidate not found")
-    get_org_event(db, candidate.event_id, admin)
-    db.delete(candidate)
+    assignment = get_org_candidate_assignment(db, assignment_id, admin)
+    db.delete(assignment)
     db.commit()
 
 
-@app.post("/candidates/{candidate_id}/resume", response_model=ResumeUploadResponse)
+@app.post("/candidates/{assignment_id}/resume", response_model=ResumeUploadResponse)
 async def upload_candidate_resume(
-    candidate_id: int,
+    assignment_id: int,
     resume: UploadFile = File(...),
     db: Session = Depends(get_db),
     principal: Principal = Depends(require_admin),
 ):
     admin = get_admin(db, principal)
-    candidate = db.get(Candidate, candidate_id)
-    if candidate is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Candidate not found")
-    get_org_event(db, candidate.event_id, admin)
+    assignment = get_org_candidate_assignment(db, assignment_id, admin)
+    candidate = get_org_candidate(db, assignment.candidate_id, admin)
 
     if resume.filename is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Resume filename is required")
@@ -591,18 +699,18 @@ async def upload_candidate_resume(
     storage_root = Path(os.getenv("RESUME_STORAGE_DIR", "storage/resumes"))
     storage_root.mkdir(parents=True, exist_ok=True)
     suffix = Path(resume.filename).suffix.lower()
-    stored_name = f"{candidate_id}_{token_hex(8)}{suffix}"
+    stored_name = f"{assignment.id}_{token_hex(8)}{suffix}"
     stored_path = storage_root / stored_name
     stored_path.write_bytes(content)
 
-    candidate.resume_path = str(stored_path).replace("\\", "/")
-    candidate.skills = sorted(set(extracted.skills), key=str.casefold)
-    candidate.status = "resume_processed"
+    assignment.resume_path = str(stored_path).replace("\\", "/")
+    assignment.skills = sorted(set(extracted.skills), key=str.casefold)
+    assignment.status = "resume_processed"
 
     sub_events = db.scalars(
-        select(SubEvent).where(SubEvent.event_id == candidate.event_id)
+        select(SubEvent).where(SubEvent.event_id == assignment.event_id)
     ).all()
-    skill_embedding = embed_text(" ".join(candidate.skills))
+    skill_embedding = embed_text(" ".join(assignment.skills))
     best_sub_event = None
     best_score = -1.0
     for sub_event in sub_events:
@@ -614,17 +722,18 @@ async def upload_candidate_resume(
             best_sub_event = sub_event
             best_score = score
     if best_sub_event is not None:
-        candidate.sub_event_id = best_sub_event.id
-        candidate.resume_score = resume_score(
-            candidate.skills,
+        assignment.sub_event_id = best_sub_event.id
+        assignment.resume_score = resume_score(
+            assignment.skills,
             f"{best_sub_event.title} {best_sub_event.job_description}",
         )
     db.commit()
-    db.refresh(candidate)
+    db.refresh(assignment)
 
     return ResumeUploadResponse(
         candidate_id=candidate.id,
-        skills=candidate.skills,
-        resume_path=candidate.resume_path,
-        status=candidate.status,
+        assignment_id=assignment.id,
+        skills=assignment.skills,
+        resume_path=assignment.resume_path,
+        status=assignment.status,
     )

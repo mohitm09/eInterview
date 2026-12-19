@@ -73,16 +73,22 @@ def setup_scoring(tmp_path, monkeypatch):
         db.flush()
 
         candidate = models.Candidate(
-            event_id=event.id,
+            org_id=organization.id,
             name="Scored Candidate",
             email="candidate@example.com",
-            interview_id="INT-SCORE",
             password_hash=hash_password("candidate-password"),
         )
         db.add(candidate)
+        db.flush()
+        assignment = models.CandidateAssignment(
+            candidate_id=candidate.id,
+            event_id=event.id,
+            interview_id="INT-SCORE",
+        )
+        db.add(assignment)
         db.commit()
-        candidate_id = candidate.id
-        event_id = candidate.event_id
+        candidate_id = assignment.id
+        event_id = assignment.event_id
 
 
 def admin_headers():
@@ -111,7 +117,7 @@ def test_cosine_similarity_and_resume_score_are_bounded():
 
 def test_sub_event_mapping_and_ranking():
     with Session(engine) as db:
-        candidate = db.get(models.Candidate, candidate_id)
+        candidate = db.get(models.CandidateAssignment, candidate_id)
         candidate.skills = ["Python", "FastAPI", "PostgreSQL", "Docker"]
         candidate.status = "resume_processed"
         candidate.sub_event_id = db.scalar(

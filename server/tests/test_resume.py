@@ -61,15 +61,21 @@ def setup_function(tmp_path, monkeypatch):
         db.flush()
 
         candidate = models.Candidate(
-            event_id=event.id,
+            org_id=organization.id,
             name="Test Candidate",
             email="candidate@example.com",
-            interview_id="INT-RESUME",
             password_hash=hash_password("candidate-password"),
         )
         db.add(candidate)
+        db.flush()
+        assignment = models.CandidateAssignment(
+            candidate_id=candidate.id,
+            event_id=event.id,
+            interview_id="INT-RESUME",
+        )
+        db.add(assignment)
         db.commit()
-        candidate_id = candidate.id
+        candidate_id = assignment.id
 
 
 def admin_headers():

@@ -203,6 +203,7 @@ button:disabled, input:disabled { cursor: wait; opacity: 0.65; }
 .candidate-form { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .candidate-form textarea, .candidate-form select, .candidate-form button { grid-column: auto; }
 .candidate-form button { justify-self: start; }
+.form-hint { color: var(--muted); font-size: 12px; font-weight: 400; }
 
 .list { max-height: 420px; overflow: auto; }
 .list-item { padding: 14px 20px; border-bottom: 1px solid #f0f1f4; }

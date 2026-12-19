@@ -26,8 +26,8 @@ The script applies all Alembic migrations and prompts for admin credentials. It 
 
 ## Event and candidate endpoints
 
-Admins can list/create/update/delete events, manage sub-events, and create/list/get candidates through the `/events`, `/sub-events`, and `/candidates` routes. All resources are scoped to the authenticated admin's organization.
+Admins can list/create/update/delete events, manage sub-events, and manage candidates through the `/events`, `/sub-events`, and `/candidates` routes. Candidate profiles are organization-wide and can be assigned to multiple events; every event assignment gets a distinct interview ID and its own resume and score. Removing a candidate from an event only removes that assignment, not the shared profile.
 
 ## Resume upload
 
-`POST /candidates/{candidate_id}/resume` accepts a PDF or DOCX multipart file. It stores the file locally, extracts text, and writes structured extracted skills to the candidate record.
+`POST /candidates/{assignment_id}/resume` accepts a PDF or DOCX multipart file. It stores the file locally, extracts text, and writes structured extracted skills to the event assignment.

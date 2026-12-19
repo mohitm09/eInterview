@@ -95,16 +95,17 @@ Set `JWT_SECRET` and optionally `JWT_EXPIRATION_MINUTES` before starting the API
 - `GET/POST /events/{event_id}/sub-events`
 - `PUT/DELETE /sub-events/{sub_event_id}`
 - `POST/GET /events/{event_id}/candidates`
-- `GET /candidates/{candidate_id}`
+- `GET /candidates` (organization-wide candidate directory)
+- `GET /candidates/{assignment_id}`
 
-All routes require an admin bearer token. Event and sub-event records are scoped to the authenticated admin's organization. Candidate creation generates an interview ID when one isn't supplied and returns the candidate password so an administrator can provide it to the candidate.
+All routes require an admin bearer token. Candidate profiles are shared across events within the authenticated admin's organization. An event assignment can be created for an existing profile or by creating a new profile; each assignment receives its own interview ID. Candidate login passwords belong to the shared profile, while resumes and scores are specific to each event assignment. Removing an assignment does not delete the shared profile.
 
 ## Resume processing
 
 Admins can upload PDF or DOCX resumes:
 
 ```text
-POST /candidates/{candidate_id}/resume
+POST /candidates/{assignment_id}/resume
 multipart/form-data field: resume
 ```
 
@@ -114,7 +115,7 @@ Resumes are limited to 10 MB. The default `LLM_MODE=mock` extracts known technic
 
 - Sub-event job descriptions are embedded automatically when created or updated.
 - Resume skills are embedded in mock mode using a deterministic 384-dimensional local representation.
-- The upload flow maps candidates to the closest sub-event and stores a 0–100 resume score.
+- The upload flow maps the event assignment to the closest sub-event and stores a 0–100 resume score for that event.
 - `GET /events/{event_id}/candidates/ranking` returns candidates highest score first.
 - Optional `sub_event_id` filtering is supported on the ranking endpoint.
 

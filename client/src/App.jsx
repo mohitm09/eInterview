@@ -21,6 +21,9 @@ function App() {
   const [selectedEventId, setSelectedEventId] = useState('')
   const [subEvents, setSubEvents] = useState([])
   const [candidates, setCandidates] = useState([])
+  const [knownCandidates, setKnownCandidates] = useState([])
+  const [candidateDirectoryLoaded, setCandidateDirectoryLoaded] = useState(false)
+  const [candidateMode, setCandidateMode] = useState('new')
   const [toast, setToast] = useState(null)
   const [pendingRequests, setPendingRequests] = useState(0)
   const [loadingTask, setLoadingTask] = useState('')
@@ -28,6 +31,7 @@ function App() {
   const [eventName, setEventName] = useState('')
   const [subEvent, setSubEvent] = useState({ title: '', job_description: '' })
   const [candidate, setCandidate] = useState({
+    candidate_id: '',
     name: '',
     email: '',
     phone: '',
@@ -53,6 +57,11 @@ function App() {
       'Content-Type': 'application/json',
     }),
     [token],
+  )
+  const availableCandidates = knownCandidates.filter(
+    (profile) => !candidates.some(
+      (assignment) => assignment.candidate_id === profile.id,
+    ),
   )
 
   const api = useCallback(async (path, options = {}) => {
@@ -108,6 +117,8 @@ function App() {
     setToken('')
     setEvents([])
     setSelectedEventId('')
+    setKnownCandidates([])
+    setCandidateDirectoryLoaded(false)
   }, [])
 
   const loadEvents = useCallback(async () => {
@@ -131,6 +142,15 @@ function App() {
       ])
       setSubEvents(roles)
       setCandidates(people)
+    } catch (requestError) {
+      showToast('error', requestError.message)
+    }
+  }, [api, headers])
+
+  const loadCandidateDirectory = useCallback(async () => {
+    try {
+      setKnownCandidates(await api('/candidates', { headers }))
+      setCandidateDirectoryLoaded(true)
     } catch (requestError) {
       showToast('error', requestError.message)
     }
@@ -196,17 +216,32 @@ function App() {
     setLoadingTarget('candidate:create')
     try {
       const payload = {
-        ...candidate,
         sub_event_id: candidate.sub_event_id ? Number(candidate.sub_event_id) : null,
+      }
+      if (candidateMode === 'existing') {
+        payload.candidate_id = Number(candidate.candidate_id)
+      } else {
+        payload.name = candidate.name
+        payload.email = candidate.email
+        payload.phone = candidate.phone
+        payload.password = candidate.password
       }
       const created = await api(`/events/${selectedEventId}/candidates`, {
         method: 'POST',
         headers,
         body: JSON.stringify(payload),
       })
-      setCandidate({ name: '', email: '', phone: '', password: '', sub_event_id: '' })
-      showToast('success', `Candidate created. Interview ID: ${created.interview_id}`)
+      setCandidate({
+        candidate_id: '',
+        name: '',
+        email: '',
+        phone: '',
+        password: '',
+        sub_event_id: '',
+      })
+      showToast('success', `Candidate assigned. Interview ID: ${created.interview_id}`)
       await loadEventDetails(selectedEventId)
+      if (candidateMode === 'new') await loadCandidateDirectory()
     } catch (requestError) {
       showToast('error', requestError.message)
     } finally {
@@ -269,6 +304,7 @@ function App() {
         await loadEvents()
       } else {
         await loadEventDetails(selectedEventId)
+        if (editing.type === 'candidate') await loadCandidateDirectory()
       }
       setEditing(null)
     } catch (requestError) {
@@ -281,10 +317,10 @@ function App() {
 
   async function deleteItem(type, item) {
     const description = type === 'event'
-      ? 'This will permanently delete the event, its sub-events, candidates, and interview data.'
+      ? 'This will permanently delete the event, its sub-events, assignments, and interview data. Candidate profiles remain available.'
       : type === 'subEvent'
         ? 'Candidates assigned to it will become unassigned.'
-        : 'This will permanently delete the candidate and their interview data.'
+        : 'This removes the candidate from this event and deletes this event assignment’s interview data. Their profile remains available.'
     if (!window.confirm(`Delete "${item.name || item.title}"? ${description}`)) return
 
     setToast(null)
@@ -314,7 +350,12 @@ function App() {
       } else {
         await loadEventDetails(selectedEventId)
       }
-      showToast('success', `${type === 'subEvent' ? 'Sub-event' : type === 'candidate' ? 'Candidate' : 'Event'} deleted.`)
+      showToast(
+        'success',
+        type === 'candidate'
+          ? 'Candidate removed from event.'
+          : `${type === 'subEvent' ? 'Sub-event' : 'Event'} deleted.`,
+      )
     } catch (requestError) {
       showToast('error', requestError.message)
     } finally {
@@ -536,31 +577,70 @@ function App() {
                 <span className="count">{candidates.length}</span>
               </div>
               <form className="stacked-form candidate-form" onSubmit={createCandidate}>
-                <input
-                  value={candidate.name}
-                  onChange={(event) => setCandidate({ ...candidate, name: event.target.value })}
-                  placeholder="Candidate name"
-                  required
-                />
-                <input
-                  type="email"
-                  value={candidate.email}
-                  onChange={(event) => setCandidate({ ...candidate, email: event.target.value })}
-                  placeholder="Email"
-                  required
-                />
-                <input
-                  value={candidate.phone}
-                  onChange={(event) => setCandidate({ ...candidate, phone: event.target.value })}
-                  placeholder="Phone"
-                />
-                <input
-                  type="password"
-                  value={candidate.password}
-                  onChange={(event) => setCandidate({ ...candidate, password: event.target.value })}
-                  placeholder="Candidate password"
-                  required
-                />
+                <select
+                  aria-label="Candidate action"
+                  value={candidateMode}
+                  onChange={(event) => {
+                    const mode = event.target.value
+                    setCandidateMode(mode)
+                    if (mode === 'existing' && !candidateDirectoryLoaded) {
+                      void loadCandidateDirectory()
+                    }
+                  }}
+                >
+                  <option value="new">Create new candidate</option>
+                  <option value="existing" disabled={candidateDirectoryLoaded && !availableCandidates.length}>
+                    Select existing candidate
+                  </option>
+                </select>
+                {candidateMode === 'existing' ? (
+                  <select
+                    aria-label="Existing candidate"
+                    value={candidate.candidate_id}
+                    onChange={(event) => setCandidate({ ...candidate, candidate_id: event.target.value })}
+                    required
+                  >
+                    <option value="">
+                      {pendingRequests > 0 && !candidateDirectoryLoaded ? 'Loading candidates…' : 'Choose a candidate'}
+                    </option>
+                    {availableCandidates.map((profile) => (
+                      <option key={profile.id} value={profile.id}>
+                        {profile.name} — {profile.email}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <>
+                    <input
+                      value={candidate.name}
+                      onChange={(event) => setCandidate({ ...candidate, name: event.target.value })}
+                      placeholder="Candidate name"
+                      required
+                    />
+                    <input
+                      type="email"
+                      value={candidate.email}
+                      onChange={(event) => setCandidate({ ...candidate, email: event.target.value })}
+                      placeholder="Email"
+                      required
+                    />
+                    <input
+                      value={candidate.phone}
+                      onChange={(event) => setCandidate({ ...candidate, phone: event.target.value })}
+                      placeholder="Phone"
+                    />
+                    <input
+                      type="password"
+                      value={candidate.password}
+                      onChange={(event) => setCandidate({ ...candidate, password: event.target.value })}
+                      placeholder="Candidate password"
+                      required
+                    />
+                    <small className="form-hint">
+                      This password is shared across the candidate’s event interview IDs.
+                    </small>
+                  </>
+                )}
                 <select
                   value={candidate.sub_event_id}
                   onChange={(event) => setCandidate({ ...candidate, sub_event_id: event.target.value })}
@@ -573,7 +653,7 @@ function App() {
                 <button className="secondary" type="submit" disabled={pendingRequests > 0}>
                   {loadingTarget === 'candidate:create' ? (
                     <span className="button-loader"><span className="loading-spinner" />Adding…</span>
-                  ) : 'Add candidate'}
+                  ) : candidateMode === 'existing' ? 'Assign candidate' : 'Create and assign'}
                 </button>
               </form>
               <div className="table-wrap">

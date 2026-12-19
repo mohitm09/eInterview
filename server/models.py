@@ -10,6 +10,7 @@ from sqlalchemy import (
     JSON,
     String,
     Text,
+    UniqueConstraint,
     func,
     text,
 )
@@ -68,17 +69,40 @@ class SubEvent(Base):
 
 class Candidate(Base):
     __tablename__ = "candidates"
+    __table_args__ = (
+        UniqueConstraint("org_id", "email", name="uq_candidates_org_email"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    org_id: Mapped[int] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"))
+    name: Mapped[str] = mapped_column(String(200))
+    email: Mapped[str] = mapped_column(String(320))
+    phone: Mapped[str | None] = mapped_column(String(50))
+    password_hash: Mapped[str] = mapped_column(String(255))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class CandidateAssignment(Base):
+    __tablename__ = "candidate_assignments"
+    __table_args__ = (
+        UniqueConstraint(
+            "event_id",
+            "candidate_id",
+            name="uq_candidate_assignments_event_candidate",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    candidate_id: Mapped[int] = mapped_column(
+        ForeignKey("candidates.id", ondelete="CASCADE")
+    )
     event_id: Mapped[int] = mapped_column(ForeignKey("events.id", ondelete="CASCADE"))
     sub_event_id: Mapped[int | None] = mapped_column(
         ForeignKey("sub_events.id", ondelete="SET NULL")
     )
-    name: Mapped[str] = mapped_column(String(200))
-    email: Mapped[str] = mapped_column(String(320))
-    phone: Mapped[str | None] = mapped_column(String(50))
     interview_id: Mapped[str] = mapped_column(String(100), unique=True)
-    password_hash: Mapped[str] = mapped_column(String(255))
     resume_path: Mapped[str | None] = mapped_column(String(500))
     skills: Mapped[list[str]] = mapped_column(
         JSON, default=list, server_default=text("'[]'")
@@ -94,8 +118,8 @@ class Interview(Base):
     __tablename__ = "interviews"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    candidate_id: Mapped[int] = mapped_column(
-        ForeignKey("candidates.id", ondelete="CASCADE")
+    candidate_assignment_id: Mapped[int] = mapped_column(
+        ForeignKey("candidate_assignments.id", ondelete="CASCADE")
     )
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

@@ -141,7 +141,11 @@ def test_candidate_create_list_and_get():
     candidate = created.json()
     assert candidate["email"] == "ada@example.com"
     assert candidate["interview_id"].startswith("INT-")
-    assert candidate["password"] == "candidate-password"
+    assert candidate["candidate_id"]
+
+    directory = client.get("/candidates", headers=headers)
+    assert directory.status_code == 200
+    assert directory.json()[0]["email"] == "ada@example.com"
 
     listing = client.get(f"/events/{event_id}/candidates", headers=headers)
     assert listing.status_code == 200
@@ -185,6 +189,128 @@ def test_candidate_create_list_and_get():
     deleted = client.delete(f"/candidates/{candidate['id']}", headers=headers)
     assert deleted.status_code == 204
     assert client.get(f"/candidates/{candidate['id']}", headers=headers).status_code == 404
+    assert client.get("/candidates", headers=headers).json()[0]["email"] == "ada@example.com"
+
+
+def test_existing_candidate_can_be_assigned_to_multiple_events():
+    headers = admin_headers()
+    first_event = client.post("/events", json={"name": "First"}, headers=headers).json()
+    second_event = client.post("/events", json={"name": "Second"}, headers=headers).json()
+    third_event = client.post("/events", json={"name": "Third"}, headers=headers).json()
+
+    first_assignment = client.post(
+        f"/events/{first_event['id']}/candidates",
+        json={
+            "name": "Shared Candidate",
+            "email": "shared@example.com",
+            "password": "shared-candidate-password",
+        },
+        headers=headers,
+    )
+    assert first_assignment.status_code == 201
+    profile_id = first_assignment.json()["candidate_id"]
+
+    assignments = [first_assignment.json()]
+    for event in (second_event, third_event):
+        response = client.post(
+            f"/events/{event['id']}/candidates",
+            json={"candidate_id": profile_id},
+            headers=headers,
+        )
+        assert response.status_code == 201
+        assignments.append(response.json())
+
+    assert all(assignment["candidate_id"] == profile_id for assignment in assignments)
+    assert len({assignment["id"] for assignment in assignments}) == 3
+    assert len({assignment["interview_id"] for assignment in assignments}) == 3
+
+    duplicate_profile = client.post(
+        f"/events/{third_event['id']}/candidates",
+        json={
+            "name": "Shared Candidate",
+            "email": "SHARED@example.com",
+            "password": "shared-candidate-password",
+        },
+        headers=headers,
+    )
+    assert duplicate_profile.status_code == 409
+    assert "Select the existing candidate" in duplicate_profile.json()["detail"]
+
+    for assignment in assignments:
+        joined = client.post(
+            "/auth/candidate/join",
+            json={
+                "interview_id": assignment["interview_id"],
+                "password": "shared-candidate-password",
+            },
+        )
+        assert joined.status_code == 200
+
+    duplicate_assignment = client.post(
+        f"/events/{first_event['id']}/candidates",
+        json={"candidate_id": profile_id},
+        headers=headers,
+    )
+    assert duplicate_assignment.status_code == 409
+    for event in (first_event, second_event, third_event):
+        listing = client.get(
+            f"/events/{event['id']}/candidates",
+            headers=headers,
+        )
+        assert listing.status_code == 200
+        assert listing.json()[0]["candidate_id"] == profile_id
+
+
+def test_candidate_directory_and_assignments_are_organization_scoped():
+    headers = admin_headers()
+    event = client.post("/events", json={"name": "First"}, headers=headers).json()
+    created = client.post(
+        f"/events/{event['id']}/candidates",
+        json={
+            "name": "Private Candidate",
+            "email": "private@example.com",
+            "password": "private-candidate-password",
+        },
+        headers=headers,
+    )
+    assert created.status_code == 201
+
+    with Session(engine) as db:
+        organization = models.Organization(name="Other Organization")
+        db.add(organization)
+        db.flush()
+        other_admin = models.Admin(
+            org_id=organization.id,
+            email="other-admin@example.com",
+            password_hash=hash_password("other-admin-password"),
+        )
+        other_event = models.Event(
+            org_id=organization.id,
+            name="Other Event",
+        )
+        db.add_all([other_admin, other_event])
+        db.commit()
+        other_event_id = other_event.id
+
+    login = client.post(
+        "/auth/admin/login",
+        json={
+            "email": "other-admin@example.com",
+            "password": "other-admin-password",
+        },
+    )
+    other_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+    directory = client.get("/candidates", headers=other_headers)
+    assert directory.status_code == 200
+    assert directory.json() == []
+
+    assignment = client.post(
+        f"/events/{other_event_id}/candidates",
+        json={"candidate_id": created.json()["candidate_id"]},
+        headers=other_headers,
+    )
+    assert assignment.status_code == 404
 
 
 def test_crud_routes_require_admin_token():
