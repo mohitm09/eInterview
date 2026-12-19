@@ -1,7 +1,18 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import './App.css'
 
 const API_URL = import.meta.env.VITE_API_URL || '/api'
+
+function Toast({ toast, onDismiss }) {
+  if (!toast) return null
+
+  return (
+    <div className={`toast ${toast.type}`} role={toast.type === 'error' ? 'alert' : 'status'}>
+      <span>{toast.message}</span>
+      <button type="button" aria-label="Dismiss notification" onClick={onDismiss}>×</button>
+    </div>
+  )
+}
 
 function App() {
   const [token, setToken] = useState(() => localStorage.getItem('admin_token') || '')
@@ -10,8 +21,10 @@ function App() {
   const [selectedEventId, setSelectedEventId] = useState('')
   const [subEvents, setSubEvents] = useState([])
   const [candidates, setCandidates] = useState([])
-  const [error, setError] = useState('')
-  const [notice, setNotice] = useState('')
+  const [toast, setToast] = useState(null)
+  const [pendingRequests, setPendingRequests] = useState(0)
+  const [loadingTask, setLoadingTask] = useState('')
+  const [loadingTarget, setLoadingTarget] = useState('')
   const [eventName, setEventName] = useState('')
   const [subEvent, setSubEvent] = useState({ title: '', job_description: '' })
   const [candidate, setCandidate] = useState({
@@ -21,6 +34,18 @@ function App() {
     password: '',
     sub_event_id: '',
   })
+  const [editing, setEditing] = useState(null)
+  const [editDraft, setEditDraft] = useState({})
+
+  useEffect(() => {
+    if (!toast) return undefined
+    const timeoutId = window.setTimeout(() => setToast(null), 5000)
+    return () => window.clearTimeout(timeoutId)
+  }, [toast])
+
+  function showToast(type, message) {
+    setToast({ type, message })
+  }
 
   const headers = useMemo(
     () => ({
@@ -30,25 +55,38 @@ function App() {
     [token],
   )
 
-  async function api(path, options = {}) {
-    const response = await fetch(`${API_URL}${path}`, options)
-    if (!response.ok) {
-      let message = `Request failed (${response.status})`
-      try {
-        const body = await response.json()
-        message = body.detail || message
-      } catch {
-        // Keep the HTTP status fallback.
+  const api = useCallback(async (path, options = {}) => {
+    setPendingRequests((count) => count + 1)
+    try {
+      const response = await fetch(`${API_URL}${path}`, options)
+      if (!response.ok) {
+        if (response.status >= 500) {
+          throw new Error('Something went wrong. Please try again.')
+        }
+
+        let message = `Request failed (${response.status})`
+        try {
+          const body = await response.json()
+          message = typeof body.detail === 'string'
+            ? body.detail
+            : 'Please check the submitted information.'
+        } catch {
+          message = 'Please check the submitted information.'
+        }
+        throw new Error(message)
       }
-      throw new Error(message)
+      if (response.status === 204) return null
+      return response.json()
+    } finally {
+      setPendingRequests((count) => Math.max(0, count - 1))
     }
-    if (response.status === 204) return null
-    return response.json()
-  }
+  }, [])
 
   async function loginAdmin(event) {
     event.preventDefault()
-    setError('')
+    setToast(null)
+    setLoadingTask('Signing in')
+    setLoadingTarget('login')
     try {
       const body = await api('/auth/admin/login', {
         method: 'POST',
@@ -58,12 +96,21 @@ function App() {
       localStorage.setItem('admin_token', body.access_token)
       setToken(body.access_token)
     } catch (requestError) {
-      setError(requestError.message)
+      showToast('error', requestError.message)
+    } finally {
+      setLoadingTask('')
+      setLoadingTarget('')
     }
   }
 
-  async function loadEvents() {
-    setError('')
+  const logout = useCallback(() => {
+    localStorage.removeItem('admin_token')
+    setToken('')
+    setEvents([])
+    setSelectedEventId('')
+  }, [])
+
+  const loadEvents = useCallback(async () => {
     try {
       const result = await api('/events', { headers })
       setEvents(result)
@@ -72,16 +119,11 @@ function App() {
       if (requestError.message.toLowerCase().includes('token')) {
         logout()
       }
-      setError(requestError.message)
+      showToast('error', requestError.message)
     }
-  }
+  }, [api, headers, logout, selectedEventId])
 
-  async function loadEventDetails(eventId) {
-    if (!eventId) {
-      setSubEvents([])
-      setCandidates([])
-      return
-    }
+  const loadEventDetails = useCallback(async (eventId) => {
     try {
       const [roles, people] = await Promise.all([
         api(`/events/${eventId}/sub-events`, { headers }),
@@ -90,53 +132,23 @@ function App() {
       setSubEvents(roles)
       setCandidates(people)
     } catch (requestError) {
-      setError(requestError.message)
+      showToast('error', requestError.message)
     }
-  }
+  }, [api, headers])
 
   useEffect(() => {
-    if (!token) return
-    fetch(`${API_URL}/events`, { headers })
-      .then((response) => response.ok ? response.json() : Promise.reject(new Error('Unable to load events')))
-      .then((result) => {
-        setEvents(result)
-        if (!selectedEventId && result.length) setSelectedEventId(String(result[0].id))
-      })
-      .catch((requestError) => setError(requestError.message))
-  }, [headers, selectedEventId, token])
+    if (token) void loadEvents()
+  }, [loadEvents, token])
 
   useEffect(() => {
-    if (!token || !selectedEventId) {
-      return
-    }
-    Promise.all([
-      fetch(`${API_URL}/events/${selectedEventId}/sub-events`, { headers }),
-      fetch(`${API_URL}/events/${selectedEventId}/candidates`, { headers }),
-    ])
-      .then(async ([rolesResponse, candidatesResponse]) => {
-        if (!rolesResponse.ok || !candidatesResponse.ok) {
-          throw new Error('Unable to load event details')
-        }
-        return [await rolesResponse.json(), await candidatesResponse.json()]
-      })
-      .then(([roles, people]) => {
-        setSubEvents(roles)
-        setCandidates(people)
-      })
-      .catch((requestError) => setError(requestError.message))
-  }, [headers, selectedEventId, token])
-
-  function logout() {
-    localStorage.removeItem('admin_token')
-    setToken('')
-    setEvents([])
-    setSelectedEventId('')
-  }
+    if (token && selectedEventId) void loadEventDetails(selectedEventId)
+  }, [loadEventDetails, selectedEventId, token])
 
   async function createEvent(event) {
     event.preventDefault()
-    setError('')
-    setNotice('')
+    setToast(null)
+    setLoadingTask('Creating event')
+    setLoadingTarget('event:create')
     try {
       const created = await api('/events', {
         method: 'POST',
@@ -144,18 +156,22 @@ function App() {
         body: JSON.stringify({ name: eventName }),
       })
       setEventName('')
-      setNotice('Event created.')
+      showToast('success', 'Event created.')
       await loadEvents()
       setSelectedEventId(String(created.id))
     } catch (requestError) {
-      setError(requestError.message)
+      showToast('error', requestError.message)
+    } finally {
+      setLoadingTask('')
+      setLoadingTarget('')
     }
   }
 
   async function createSubEvent(event) {
     event.preventDefault()
-    setError('')
-    setNotice('')
+    setToast(null)
+    setLoadingTask('Creating sub-event')
+    setLoadingTarget('subEvent:create')
     try {
       await api(`/events/${selectedEventId}/sub-events`, {
         method: 'POST',
@@ -163,17 +179,21 @@ function App() {
         body: JSON.stringify(subEvent),
       })
       setSubEvent({ title: '', job_description: '' })
-      setNotice('Sub-event created.')
+      showToast('success', 'Sub-event created.')
       await loadEventDetails(selectedEventId)
     } catch (requestError) {
-      setError(requestError.message)
+      showToast('error', requestError.message)
+    } finally {
+      setLoadingTask('')
+      setLoadingTarget('')
     }
   }
 
   async function createCandidate(event) {
     event.preventDefault()
-    setError('')
-    setNotice('')
+    setToast(null)
+    setLoadingTask('Adding candidate')
+    setLoadingTarget('candidate:create')
     try {
       const payload = {
         ...candidate,
@@ -185,29 +205,144 @@ function App() {
         body: JSON.stringify(payload),
       })
       setCandidate({ name: '', email: '', phone: '', password: '', sub_event_id: '' })
-      setNotice(`Candidate created. Interview ID: ${created.interview_id}`)
+      showToast('success', `Candidate created. Interview ID: ${created.interview_id}`)
       await loadEventDetails(selectedEventId)
     } catch (requestError) {
-      setError(requestError.message)
+      showToast('error', requestError.message)
+    } finally {
+      setLoadingTask('')
+      setLoadingTarget('')
+    }
+  }
+
+  function startEditing(type, item) {
+    setEditing({ type, id: item.id })
+    if (type === 'event') {
+      setEditDraft({ name: item.name })
+    } else if (type === 'subEvent') {
+      setEditDraft({ title: item.title, job_description: item.job_description })
+    } else {
+      setEditDraft({
+        name: item.name,
+        email: item.email,
+        phone: item.phone || '',
+        sub_event_id: item.sub_event_id ? String(item.sub_event_id) : '',
+        password: '',
+      })
+    }
+    setToast(null)
+  }
+
+  async function saveEdit(event) {
+    event.preventDefault()
+    setToast(null)
+    const loadingLabel = editing.type === 'subEvent'
+      ? 'Updating sub-event'
+      : editing.type === 'candidate'
+        ? 'Updating candidate'
+        : 'Updating event'
+    setLoadingTask(loadingLabel)
+    setLoadingTarget(`${editing.type}:${editing.id}`)
+    try {
+      let path
+      let payload = editDraft
+      let message
+      if (editing.type === 'event') {
+        path = `/events/${editing.id}`
+        message = 'Event updated.'
+      } else if (editing.type === 'subEvent') {
+        path = `/sub-events/${editing.id}`
+        message = 'Sub-event updated.'
+      } else {
+        path = `/candidates/${editing.id}`
+        payload = {
+          ...editDraft,
+          sub_event_id: editDraft.sub_event_id ? Number(editDraft.sub_event_id) : null,
+        }
+        if (!payload.password) delete payload.password
+        message = 'Candidate updated.'
+      }
+
+      await api(path, { method: 'PUT', headers, body: JSON.stringify(payload) })
+      showToast('success', message)
+      if (editing.type === 'event') {
+        await loadEvents()
+      } else {
+        await loadEventDetails(selectedEventId)
+      }
+      setEditing(null)
+    } catch (requestError) {
+      showToast('error', requestError.message)
+    } finally {
+      setLoadingTask('')
+      setLoadingTarget('')
+    }
+  }
+
+  async function deleteItem(type, item) {
+    const description = type === 'event'
+      ? 'This will permanently delete the event, its sub-events, candidates, and interview data.'
+      : type === 'subEvent'
+        ? 'Candidates assigned to it will become unassigned.'
+        : 'This will permanently delete the candidate and their interview data.'
+    if (!window.confirm(`Delete "${item.name || item.title}"? ${description}`)) return
+
+    setToast(null)
+    const loadingLabel = type === 'subEvent'
+      ? 'Deleting sub-event'
+      : type === 'candidate'
+        ? 'Deleting candidate'
+        : 'Deleting event'
+    setLoadingTask(loadingLabel)
+    setLoadingTarget(`${type}:${item.id}`)
+    try {
+      const path = type === 'event'
+        ? `/events/${item.id}`
+        : type === 'subEvent'
+          ? `/sub-events/${item.id}`
+          : `/candidates/${item.id}`
+      await api(path, { method: 'DELETE', headers })
+
+      if (type === 'event') {
+        const remainingEvents = events.filter((event) => event.id !== item.id)
+        setEvents(remainingEvents)
+        setSelectedEventId(remainingEvents.length ? String(remainingEvents[0].id) : '')
+        if (!remainingEvents.length) {
+          setSubEvents([])
+          setCandidates([])
+        }
+      } else {
+        await loadEventDetails(selectedEventId)
+      }
+      showToast('success', `${type === 'subEvent' ? 'Sub-event' : type === 'candidate' ? 'Candidate' : 'Event'} deleted.`)
+    } catch (requestError) {
+      showToast('error', requestError.message)
+    } finally {
+      setLoadingTask('')
+      setLoadingTarget('')
     }
   }
 
   async function uploadResume(candidateId, file) {
     if (!file) return
-    setError('')
-    setNotice('')
+    setToast(null)
+    setLoadingTask('Parsing resume')
+    setLoadingTarget(`candidate:${candidateId}`)
     try {
       const form = new FormData()
       form.append('resume', file)
-      const result = await api(`/candidates/${candidateId}/resume`, {
+      await api(`/candidates/${candidateId}/resume`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
         body: form,
       })
-      setNotice(`Resume processed. Skills: ${result.skills.join(', ') || 'None detected'}`)
+      showToast('success', 'Resume uploaded and processed successfully.')
       await loadEventDetails(selectedEventId)
     } catch (requestError) {
-      setError(requestError.message)
+      showToast('error', requestError.message)
+    } finally {
+      setLoadingTask('')
+      setLoadingTarget('')
     }
   }
 
@@ -219,7 +354,7 @@ function App() {
           <p className="eyebrow">Admin portal</p>
           <h1>AI Interview Portal</h1>
           <p className="muted">Sign in to manage events and candidates.</p>
-          {error && <div className="alert error">{error}</div>}
+          <Toast toast={toast} onDismiss={() => setToast(null)} />
           <form onSubmit={loginAdmin}>
             <label>
               Email
@@ -239,7 +374,11 @@ function App() {
                 required
               />
             </label>
-            <button className="primary" type="submit">Sign in</button>
+            <button className="primary" type="submit" disabled={pendingRequests > 0}>
+              {loadingTarget === 'login' ? (
+                <span className="button-loader"><span className="loading-spinner" />Signing in…</span>
+              ) : 'Sign in'}
+            </button>
           </form>
         </section>
       </main>
@@ -258,7 +397,7 @@ function App() {
         <button className="logout" type="button" onClick={logout}>Sign out</button>
       </aside>
 
-      <main className="workspace">
+      <main className="workspace" aria-busy={pendingRequests > 0}>
         <header className="topbar">
           <div>
             <p className="eyebrow">Admin workspace</p>
@@ -266,20 +405,23 @@ function App() {
           </div>
         </header>
 
-        {(error || notice) && (
-          <div className={`alert ${error ? 'error' : 'success'}`}>
-            {error || notice}
-          </div>
-        )}
+        <Toast toast={toast} onDismiss={() => setToast(null)} />
 
         <section className="control-row">
           <label className="event-select">
             Active event
             <select
               value={selectedEventId}
-              onChange={(event) => setSelectedEventId(event.target.value)}
+              disabled={pendingRequests > 0}
+              onChange={(event) => {
+                setSelectedEventId(event.target.value)
+                setSubEvents([])
+                setCandidates([])
+              }}
             >
-              <option value="">Select an event</option>
+              <option value="">
+                {pendingRequests > 0 && !events.length ? 'Loading events…' : 'Select an event'}
+              </option>
               {events.map((item) => (
                 <option key={item.id} value={item.id}>{item.name}</option>
               ))}
@@ -292,8 +434,36 @@ function App() {
               placeholder="New event name"
               required
             />
-            <button className="primary" type="submit">Create event</button>
+            <button className="primary" type="submit" disabled={pendingRequests > 0}>
+              {loadingTarget === 'event:create' ? (
+                <span className="button-loader"><span className="loading-spinner" />Creating event…</span>
+              ) : 'Create event'}
+            </button>
           </form>
+          {events.find((item) => String(item.id) === selectedEventId) && (
+            <div className="item-actions">
+              <button
+                className="action-button"
+                type="button"
+                disabled={pendingRequests > 0}
+                onClick={() => startEditing('event', events.find((item) => String(item.id) === selectedEventId))}
+              >
+                {loadingTarget === `event:${selectedEventId}` && loadingTask === 'Updating event' ? (
+                  <span className="button-loader"><span className="loading-spinner" />Updating event…</span>
+                ) : 'Edit event'}
+              </button>
+              <button
+                className="action-button danger"
+                type="button"
+                disabled={pendingRequests > 0}
+                onClick={() => deleteItem('event', events.find((item) => String(item.id) === selectedEventId))}
+              >
+                {loadingTarget === `event:${selectedEventId}` && loadingTask === 'Deleting event' ? (
+                  <span className="button-loader"><span className="loading-spinner" />Deleting event…</span>
+                ) : 'Delete'}
+              </button>
+            </div>
+          )}
         </section>
 
         {selectedEventId && (
@@ -320,16 +490,40 @@ function App() {
                   rows="4"
                   required
                 />
-                <button className="secondary" type="submit">Add sub-event</button>
+                <button className="secondary" type="submit" disabled={pendingRequests > 0}>
+                  {loadingTarget === 'subEvent:create' ? (
+                    <span className="button-loader"><span className="loading-spinner" />Creating…</span>
+                  ) : 'Add sub-event'}
+                </button>
               </form>
               <div className="list">
                 {subEvents.map((role) => (
                   <article className="list-item" key={role.id}>
-                    <strong>{role.title}</strong>
+                    <div className="list-item-heading">
+                      <strong>{role.title}</strong>
+                      <div className="item-actions">
+                        <button className="action-button" type="button" disabled={pendingRequests > 0} onClick={() => startEditing('subEvent', role)}>
+                          {loadingTarget === `subEvent:${role.id}` && loadingTask === 'Updating sub-event' ? (
+                            <span className="button-loader"><span className="loading-spinner" />Updating…</span>
+                          ) : 'Edit'}
+                        </button>
+                        <button className="action-button danger" type="button" disabled={pendingRequests > 0} onClick={() => deleteItem('subEvent', role)}>
+                          {loadingTarget === `subEvent:${role.id}` && loadingTask === 'Deleting sub-event' ? (
+                            <span className="button-loader"><span className="loading-spinner" />Deleting…</span>
+                          ) : 'Delete'}
+                        </button>
+                      </div>
+                    </div>
                     <p>{role.job_description}</p>
                   </article>
                 ))}
-                {!subEvents.length && <p className="empty">No sub-events yet.</p>}
+                {!subEvents.length && (
+                  <p className="empty">
+                    {pendingRequests > 0 ? (
+                      <span className="button-loader"><span className="loading-spinner" />Loading sub-events…</span>
+                    ) : 'No sub-events yet.'}
+                  </p>
+                )}
               </div>
             </section>
 
@@ -376,7 +570,11 @@ function App() {
                     <option key={role.id} value={role.id}>{role.title}</option>
                   ))}
                 </select>
-                <button className="secondary" type="submit">Add candidate</button>
+                <button className="secondary" type="submit" disabled={pendingRequests > 0}>
+                  {loadingTarget === 'candidate:create' ? (
+                    <span className="button-loader"><span className="loading-spinner" />Adding…</span>
+                  ) : 'Add candidate'}
+                </button>
               </form>
               <div className="table-wrap">
                 <table>
@@ -384,8 +582,10 @@ function App() {
                     <tr>
                       <th>Candidate</th>
                       <th>Status</th>
+                      <th>Resume score</th>
                       <th>Skills</th>
                       <th>Resume</th>
+                      <th>Actions</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -396,23 +596,153 @@ function App() {
                           <small>{person.email}</small>
                         </td>
                         <td><span className="status">{person.status}</span></td>
+                        <td>{typeof person.resume_score === 'number' ? `${person.resume_score.toFixed(1)}%` : 'Not scored'}</td>
                         <td>{person.skills?.length ? person.skills.join(', ') : '—'}</td>
                         <td>
                           <label className="upload-button">
-                            {person.resume_path ? 'Replace resume' : 'Upload resume'}
+                            {loadingTarget === `candidate:${person.id}` && loadingTask === 'Parsing resume' ? (
+                              <span className="button-loader"><span className="loading-spinner" />Parsing resume…</span>
+                            ) : person.resume_path ? 'Replace resume' : 'Upload resume'}
                             <input
                               type="file"
                               accept=".pdf,.docx"
+                              disabled={pendingRequests > 0}
                               onChange={(event) => uploadResume(person.id, event.target.files[0])}
                             />
                           </label>
+                        </td>
+                        <td>
+                          <div className="item-actions">
+                            <button className="action-button" type="button" disabled={pendingRequests > 0} onClick={() => startEditing('candidate', person)}>
+                              {loadingTarget === `candidate:${person.id}` && loadingTask === 'Updating candidate' ? (
+                                <span className="button-loader"><span className="loading-spinner" />Updating…</span>
+                              ) : 'Edit'}
+                            </button>
+                            <button className="action-button danger" type="button" disabled={pendingRequests > 0} onClick={() => deleteItem('candidate', person)}>
+                              {loadingTarget === `candidate:${person.id}` && loadingTask === 'Deleting candidate' ? (
+                                <span className="button-loader"><span className="loading-spinner" />Deleting…</span>
+                              ) : 'Delete'}
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
-                {!candidates.length && <p className="empty table-empty">No candidates yet.</p>}
+                {!candidates.length && (
+                  <p className="empty table-empty">
+                    {pendingRequests > 0 ? (
+                      <span className="button-loader"><span className="loading-spinner" />Loading candidates…</span>
+                    ) : 'No candidates yet.'}
+                  </p>
+                )}
               </div>
+            </section>
+          </div>
+        )}
+        {editing && (
+          <div className="modal-backdrop" onMouseDown={() => !pendingRequests && setEditing(null)}>
+            <section
+              className="edit-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="edit-title"
+              onMouseDown={(event) => event.stopPropagation()}
+            >
+              <h2 id="edit-title">
+                Edit {editing.type === 'subEvent' ? 'sub-event' : editing.type}
+              </h2>
+              <form className="stacked-form" onSubmit={saveEdit}>
+                {editing.type === 'event' && (
+                  <label>
+                    Event name
+                    <input
+                      value={editDraft.name}
+                      onChange={(event) => setEditDraft({ ...editDraft, name: event.target.value })}
+                      required
+                    />
+                  </label>
+                )}
+                {editing.type === 'subEvent' && (
+                  <>
+                    <label>
+                      Role title
+                      <input
+                        value={editDraft.title}
+                        onChange={(event) => setEditDraft({ ...editDraft, title: event.target.value })}
+                        required
+                      />
+                    </label>
+                    <label>
+                      Job description
+                      <textarea
+                        value={editDraft.job_description}
+                        onChange={(event) => setEditDraft({ ...editDraft, job_description: event.target.value })}
+                        rows="5"
+                        required
+                      />
+                    </label>
+                  </>
+                )}
+                {editing.type === 'candidate' && (
+                  <>
+                    <label>
+                      Name
+                      <input
+                        value={editDraft.name}
+                        onChange={(event) => setEditDraft({ ...editDraft, name: event.target.value })}
+                        required
+                      />
+                    </label>
+                    <label>
+                      Email
+                      <input
+                        type="email"
+                        value={editDraft.email}
+                        onChange={(event) => setEditDraft({ ...editDraft, email: event.target.value })}
+                        required
+                      />
+                    </label>
+                    <label>
+                      Phone
+                      <input
+                        value={editDraft.phone}
+                        onChange={(event) => setEditDraft({ ...editDraft, phone: event.target.value })}
+                      />
+                    </label>
+                    <label>
+                      Sub-event
+                      <select
+                        value={editDraft.sub_event_id}
+                        onChange={(event) => setEditDraft({ ...editDraft, sub_event_id: event.target.value })}
+                      >
+                        <option value="">Unassigned</option>
+                        {subEvents.map((role) => (
+                          <option key={role.id} value={role.id}>{role.title}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label>
+                      Reset password (optional)
+                      <input
+                        type="password"
+                        value={editDraft.password}
+                        onChange={(event) => setEditDraft({ ...editDraft, password: event.target.value })}
+                        minLength="12"
+                        autoComplete="new-password"
+                      />
+                    </label>
+                  </>
+                )}
+                <div className="modal-actions">
+                  <button className="action-button" type="button" disabled={pendingRequests > 0} onClick={() => setEditing(null)}>Cancel</button>
+                  <button className="primary" type="submit" disabled={pendingRequests > 0}>
+                    {loadingTarget === `${editing.type}:${editing.id}` ? (
+                      <span className="button-loader"><span className="loading-spinner" />{loadingTask}…</span>
+                    ) : 'Save changes'}
+                  </button>
+                </div>
+              </form>
             </section>
           </div>
         )}

@@ -76,10 +76,9 @@ def extract_skills(text: str) -> ExtractedSkills:
         raise RuntimeError("LITELLM_URL is required when LLM_MODE is not mock")
 
     prompt = (
-        "Extract a concise list of professional technical skills from this resume. "
-        "Return only valid JSON in the form {\"skills\":[\"Skill\"]}. "
-        "Do not include tools or technologies with no evidence.\n\n"
-        f"Resume:\n{text[:12000]}"
+        "Identify technical and professional skills explicitly supported by this resume. "
+        "Include concise skill names only. Do not infer skills without evidence.\n\n"
+        f"Resume text:\n{text[:12000]}"
     )
     headers = {"Content-Type": "application/json"}
     if api_key:
@@ -90,9 +89,34 @@ def extract_skills(text: str) -> ExtractedSkills:
         headers=headers,
         json={
             "model": model,
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "Extract resume skills and return them using the required response schema.",
+                },
+                {"role": "user", "content": prompt},
+            ],
             "temperature": 0,
-            "response_format": {"type": "json_object"},
+            "reasoning_effort": "low",
+            "max_completion_tokens": 2048,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "extracted_skills",
+                    "strict": True,
+                    "schema": {
+                        "type": "object",
+                        "properties": {
+                            "skills": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            }
+                        },
+                        "required": ["skills"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
         },
         timeout=60,
     )

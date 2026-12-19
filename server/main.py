@@ -4,7 +4,8 @@ from pathlib import Path
 from secrets import token_hex
 from fastapi import Depends, FastAPI, File, HTTPException, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, ConfigDict, EmailStr
+import httpx
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
 from sqlalchemy import select
 
 from auth import (
@@ -153,6 +154,14 @@ class CandidateCreate(BaseModel):
     phone: str | None = None
     password: str
     interview_id: str | None = None
+
+
+class CandidateUpdate(BaseModel):
+    sub_event_id: int | None = None
+    name: str | None = None
+    email: EmailStr | None = None
+    phone: str | None = None
+    password: str | None = Field(default=None, min_length=12)
 
 
 class CandidateResponse(BaseModel):
@@ -484,6 +493,62 @@ def get_candidate(
     return candidate
 
 
+@app.put("/candidates/{candidate_id}", response_model=CandidateResponse)
+def update_candidate(
+    candidate_id: int,
+    payload: CandidateUpdate,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_admin),
+):
+    admin = get_admin(db, principal)
+    candidate = db.get(Candidate, candidate_id)
+    if candidate is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Candidate not found")
+    get_org_event(db, candidate.event_id, admin)
+
+    changes = payload.model_dump(exclude_unset=True)
+    if changes.get("name", candidate.name) is None or changes.get("email", candidate.email) is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Candidate name and email cannot be empty",
+        )
+    sub_event_id = changes.get("sub_event_id", candidate.sub_event_id)
+    if sub_event_id is not None:
+        sub_event = get_org_sub_event(db, sub_event_id, admin)
+        if sub_event.event_id != candidate.event_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Sub-event does not belong to this event",
+            )
+
+    password = changes.pop("password", None)
+    if password is not None:
+        candidate.password_hash = hash_password(password)
+    if "email" in changes and changes["email"] is not None:
+        changes["email"] = str(changes["email"])
+    for field, value in changes.items():
+        setattr(candidate, field, value)
+
+    db.commit()
+    db.refresh(candidate)
+    return candidate
+
+
+@app.delete("/candidates/{candidate_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_candidate(
+    candidate_id: int,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_admin),
+):
+    admin = get_admin(db, principal)
+    candidate = db.get(Candidate, candidate_id)
+    if candidate is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Candidate not found")
+    get_org_event(db, candidate.event_id, admin)
+    db.delete(candidate)
+    db.commit()
+
+
 @app.post("/candidates/{candidate_id}/resume", response_model=ResumeUploadResponse)
 async def upload_candidate_resume(
     candidate_id: int,
@@ -511,7 +576,17 @@ async def upload_candidate_resume(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
-    extracted = extract_skills(text)
+    try:
+        extracted = extract_skills(text)
+    except httpx.HTTPStatusError as exc:
+        provider_detail = exc.response.text[:500] or "No response details"
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=(
+                f"Skill extraction provider returned HTTP "
+                f"{exc.response.status_code}: {provider_detail}"
+            ),
+        ) from exc
 
     storage_root = Path(os.getenv("RESUME_STORAGE_DIR", "storage/resumes"))
     storage_root.mkdir(parents=True, exist_ok=True)

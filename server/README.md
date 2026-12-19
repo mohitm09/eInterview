@@ -15,7 +15,14 @@ uv sync --group dev
 uv run pytest
 ```
 
-Copy `../.env.example` to `.env` and set `JWT_SECRET` before running authentication endpoints.
+Create a root `.env` from `../.env.example`, configure `DATABASE_URL`, and initialize the schema plus the first admin account:
+
+```powershell
+uv sync --group dev
+uv run python initialize_db.py
+```
+
+The script applies all Alembic migrations and prompts for admin credentials. It stores only a password hash and does not reset an existing admin account.
 
 ## Event and candidate endpoints
 

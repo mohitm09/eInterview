@@ -7,12 +7,13 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from fastapi.testclient import TestClient
+import httpx
 
 import models
 from auth import get_db, hash_password
 from database import Base
 from main import app
-from resume import extract_resume_text, mock_extract_skills
+from resume import extract_resume_text, extract_skills, mock_extract_skills
 
 
 engine = create_engine(
@@ -99,6 +100,40 @@ def test_mock_structured_skill_extraction():
     assert extracted.skills == ["Python", "React", "FastAPI", "PostgreSQL", "Docker"]
 
 
+def test_groq_skill_extraction_uses_strict_json_schema(monkeypatch):
+    monkeypatch.setenv("LLM_MODE", "litellm")
+    monkeypatch.setenv("LITELLM_URL", "https://api.groq.com/openai/v1")
+    monkeypatch.setenv("LLM_MODEL", "openai/gpt-oss-20b")
+    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    captured = {}
+
+    def fake_post(url, **kwargs):
+        captured["url"] = url
+        captured["request"] = kwargs
+        request = httpx.Request("POST", url)
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "choices": [
+                    {"message": {"content": '{"skills":["Python","FastAPI"]}'}}
+                ]
+            },
+        )
+
+    monkeypatch.setattr("resume.httpx.post", fake_post)
+    extracted = extract_skills("Python and FastAPI experience")
+
+    assert extracted.skills == ["Python", "FastAPI"]
+    assert captured["url"] == "https://api.groq.com/openai/v1/chat/completions"
+    response_format = captured["request"]["json"]["response_format"]
+    assert response_format["type"] == "json_schema"
+    assert response_format["json_schema"]["strict"] is True
+    assert response_format["json_schema"]["schema"]["required"] == ["skills"]
+    assert captured["request"]["json"]["reasoning_effort"] == "low"
+    assert captured["request"]["json"]["max_completion_tokens"] == 2048
+
+
 def test_resume_upload_updates_candidate():
     document = Document()
     document.add_paragraph("Developer with Python, React, Docker and PostgreSQL experience.")
@@ -135,3 +170,29 @@ def test_resume_rejects_empty_and_unsupported_files():
         headers=admin_headers(),
     )
     assert unsupported.status_code == 400
+
+
+def test_provider_error_is_returned_as_gateway_error(monkeypatch):
+    def reject_extraction(_text):
+        request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+        response = httpx.Response(
+            404,
+            request=request,
+            text='{"error":{"message":"model not found"}}',
+        )
+        raise httpx.HTTPStatusError("Not Found", request=request, response=response)
+
+    monkeypatch.setattr("main.extract_skills", reject_extraction)
+
+    document = Document()
+    document.add_paragraph("Python developer")
+    output = BytesIO()
+    document.save(output)
+    response = client.post(
+        f"/candidates/{candidate_id}/resume",
+        files={"resume": ("candidate.docx", output.getvalue(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+        headers=admin_headers(),
+    )
+
+    assert response.status_code == 502
+    assert "model not found" in response.json()["detail"]

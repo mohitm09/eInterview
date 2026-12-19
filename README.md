@@ -13,6 +13,18 @@ See the [build plan](./ai_interview_portal_plan.md) for the MVP scope and schedu
 
 ## Run locally
 
+### Initialize the database and create an admin
+
+Create a root `.env` based on [`.env.example`](./.env.example), set `DATABASE_URL` to your PostgreSQL connection, then run:
+
+```powershell
+cd server
+uv sync --group dev
+uv run python initialize_db.py
+```
+
+The script applies all Alembic migrations, prompts for an admin email and organization name, and securely prompts for an admin password. The plaintext password is never saved. Running it again with the same email leaves that existing account unchanged.
+
 ### Docker Compose
 
 Start the web app, API, and database from the repository root:
@@ -114,4 +126,4 @@ Resumes are limited to 10 MB. The default `LLM_MODE=mock` extracts known technic
 - GitHub Actions workflow for backend smoke tests and frontend build
 - Admin React shell for event setup, sub-events, candidate creation, and resume uploads
 
-Authentication, event and candidate workflows, resume processing, interview sessions, and reports are planned but not implemented yet.
+Admin authentication, event and candidate management, resume processing, and resume scoring are implemented. The interview engine and reports remain planned.

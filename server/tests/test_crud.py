@@ -151,6 +151,41 @@ def test_candidate_create_list_and_get():
     assert detail.status_code == 200
     assert detail.json()["status"] == "pending"
 
+    updated = client.put(
+        f"/candidates/{candidate['id']}",
+        json={
+            "name": "Ada Byron",
+            "phone": "555-0100",
+            "sub_event_id": None,
+            "password": "new-candidate-password",
+        },
+        headers=headers,
+    )
+    assert updated.status_code == 200
+    assert updated.json()["name"] == "Ada Byron"
+    assert updated.json()["sub_event_id"] is None
+    assert "password" not in updated.json()
+
+    invalid_password = client.put(
+        f"/candidates/{candidate['id']}",
+        json={"password": "short"},
+        headers=headers,
+    )
+    assert invalid_password.status_code == 422
+
+    joined = client.post(
+        "/auth/candidate/join",
+        json={
+            "interview_id": candidate["interview_id"],
+            "password": "new-candidate-password",
+        },
+    )
+    assert joined.status_code == 200
+
+    deleted = client.delete(f"/candidates/{candidate['id']}", headers=headers)
+    assert deleted.status_code == 204
+    assert client.get(f"/candidates/{candidate['id']}", headers=headers).status_code == 404
+
 
 def test_crud_routes_require_admin_token():
     no_token = client.get("/events")
@@ -186,3 +221,20 @@ def test_candidate_rejects_sub_event_from_another_event():
         headers=headers,
     )
     assert created.status_code == 400
+
+    candidate_event = client.post(
+        f"/events/{second_id}/candidates",
+        json={
+            "name": "Candidate",
+            "email": "candidate@example.com",
+            "password": "password",
+        },
+        headers=headers,
+    )
+    candidate_id = candidate_event.json()["id"]
+    updated = client.put(
+        f"/candidates/{candidate_id}",
+        json={"sub_event_id": sub_event.json()["id"]},
+        headers=headers,
+    )
+    assert updated.status_code == 400

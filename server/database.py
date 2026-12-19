@@ -9,7 +9,11 @@ DATABASE_URL = os.getenv(
     "postgresql+psycopg://einterview:einterview@localhost:5432/einterview",
 )
 
-engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+engine = create_engine(
+    DATABASE_URL,
+    pool_pre_ping=True,
+    connect_args={"connect_timeout": 10},
+)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
 
