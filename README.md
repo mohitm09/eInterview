@@ -13,6 +13,18 @@ See the [build plan](./ai_interview_portal_plan.md) for the MVP scope and schedu
 
 ## Run locally
 
+### Initialize the database and create an admin
+
+Create a root `.env` based on [`.env.example`](./.env.example), set `DATABASE_URL` to your PostgreSQL connection, then run:
+
+```powershell
+cd server
+uv sync --group dev
+uv run python initialize_db.py
+```
+
+The script applies all Alembic migrations, prompts for an admin email and organization name, and securely prompts for an admin password. The plaintext password is never saved. Running it again with the same email leaves that existing account unchanged.
+
 ### Docker Compose
 
 Start the web app, API, and database from the repository root:
@@ -66,11 +78,58 @@ npm run build
 npm run lint
 ```
 
+## Authentication
+
+- `POST /auth/admin/login` accepts `{ "email": "...", "password": "..." }`
+- `POST /auth/candidate/join` accepts `{ "interview_id": "...", "password": "..." }`
+- Both endpoints return a bearer access token
+- `GET /auth/admin/me` requires an admin token
+- `GET /auth/candidate/me` requires a candidate token
+
+Set `JWT_SECRET` and optionally `JWT_EXPIRATION_MINUTES` before starting the API. The development fallback is not suitable outside local testing.
+
+## Event and candidate CRUD
+
+- `GET/POST /events`
+- `GET/PUT/DELETE /events/{event_id}`
+- `GET/POST /events/{event_id}/sub-events`
+- `PUT/DELETE /sub-events/{sub_event_id}`
+- `POST/GET /events/{event_id}/candidates`
+- `GET /events/{event_id}/candidates/{assignment_id}/role-scores`
+- `GET /candidates` (organization-wide candidate directory)
+- `GET /candidates/{assignment_id}`
+
+All routes require an admin bearer token. Candidate profiles are shared across events within the authenticated admin's organization. An event assignment can be created for an existing profile or by creating a new profile; each assignment receives its own interview ID. Candidate login passwords belong to the shared profile, while resumes and scores are specific to each event assignment. Removing an assignment does not delete the shared profile.
+
+## Resume processing
+
+Admins can upload PDF or DOCX resumes:
+
+```text
+POST /candidates/{assignment_id}/resume
+multipart/form-data field: resume
+```
+
+Resumes are limited to 10 MB. The default `LLM_MODE=mock` extracts known technical skills locally. Set `LLM_MODE=litellm`, `LITELLM_URL`, and optionally `LLM_MODEL` and `LLM_API_KEY` for structured OpenAI-compatible skill extraction.
+
+## Resume scoring
+
+- Sub-event job descriptions are embedded automatically when created or updated.
+- Full extracted resume text and each job description are embedded using a deterministic 384-dimensional local representation; cosine similarity produces the resume score.
+- After upgrading to this scoring model, re-upload existing resumes to replace legacy skill-only scores with full-resume scores.
+- When automatic assignment is selected, the resume workflow compares the full resume with every sub-event JD and assigns the highest-scoring role. Otherwise, it scores only the manually selected role.
+- Resume processing uses a `ResumeParsingAgent` followed by a `RoleAssigningAgent`; role scoring is deterministic and does not make an additional LLM call.
+- Scores are 0–100 and specific to the event assignment.
+- Admins can choose **View JD scores** on a candidate row to see the resume score for every sub-event in the selected event and which role is currently assigned.
+- `GET /events/{event_id}/candidates/ranking` returns candidates highest score first.
+- Optional `sub_event_id` filtering is supported on the ranking endpoint.
+
 ## Current foundation
 
 - FastAPI application with a health endpoint and local CORS configuration
 - Initial Alembic migration and SQLAlchemy models for organizations, events, candidates, interviews, questions, answers, and LLM usage
 - Dockerfiles and Compose configuration for the web app, API, and PostgreSQL/pgvector
 - GitHub Actions workflow for backend smoke tests and frontend build
+- Admin React shell for event setup, sub-events, candidate creation, and resume uploads
 
-Authentication, event and candidate workflows, resume processing, interview sessions, and reports are planned but not implemented yet.
+Admin authentication, event and candidate management, resume processing, and resume scoring are implemented. The interview engine and reports remain planned.

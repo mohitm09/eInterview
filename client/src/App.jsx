@@ -1,121 +1,938 @@
-import { useState } from 'react'
-import heroImg from './assets/hero.png'
-import reactLogo from './assets/react.svg'
-import viteLogo from './assets/vite.svg'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import './App.css'
 
-function App() {
-  const [count, setCount] = useState(0)
+const API_URL = import.meta.env.VITE_API_URL || '/api'
+
+function Toast({ toast, onDismiss }) {
+  if (!toast) return null
 
   return (
-    <>
-      <section id="center">
-        <div className="hero">
-          <img src={heroImg} className="base" width="170" height="179" alt="" />
-          <img src={reactLogo} className="framework" alt="React logo" />
-          <img src={viteLogo} className="vite" alt="Vite logo" />
-        </div>
+    <div className={`toast ${toast.type}`} role={toast.type === 'error' ? 'alert' : 'status'}>
+      <span>{toast.message}</span>
+      <button type="button" aria-label="Dismiss notification" onClick={onDismiss}>×</button>
+    </div>
+  )
+}
+
+function App() {
+  const [token, setToken] = useState(() => localStorage.getItem('admin_token') || '')
+  const [login, setLogin] = useState({ email: '', password: '' })
+  const [events, setEvents] = useState([])
+  const [selectedEventId, setSelectedEventId] = useState('')
+  const [subEvents, setSubEvents] = useState([])
+  const [candidates, setCandidates] = useState([])
+  const [knownCandidates, setKnownCandidates] = useState([])
+  const [candidateDirectoryLoaded, setCandidateDirectoryLoaded] = useState(false)
+  const [candidateMode, setCandidateMode] = useState('new')
+  const [toast, setToast] = useState(null)
+  const [pendingRequests, setPendingRequests] = useState(0)
+  const [loadingTask, setLoadingTask] = useState('')
+  const [loadingTarget, setLoadingTarget] = useState('')
+  const [eventName, setEventName] = useState('')
+  const [subEvent, setSubEvent] = useState({ title: '', job_description: '' })
+  const [candidate, setCandidate] = useState({
+    candidate_id: '',
+    name: '',
+    email: '',
+    phone: '',
+    password: '',
+    sub_event_id: '',
+  })
+  const [editing, setEditing] = useState(null)
+  const [editDraft, setEditDraft] = useState({})
+  const [scoreDetails, setScoreDetails] = useState(null)
+
+  useEffect(() => {
+    if (!toast) return undefined
+    const timeoutId = window.setTimeout(() => setToast(null), 5000)
+    return () => window.clearTimeout(timeoutId)
+  }, [toast])
+
+  function showToast(type, message) {
+    setToast({ type, message })
+  }
+
+  const headers = useMemo(
+    () => ({
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    }),
+    [token],
+  )
+  const availableCandidates = knownCandidates.filter(
+    (profile) => !candidates.some(
+      (assignment) => assignment.candidate_id === profile.id,
+    ),
+  )
+
+  const api = useCallback(async (path, options = {}) => {
+    setPendingRequests((count) => count + 1)
+    try {
+      const response = await fetch(`${API_URL}${path}`, options)
+      if (!response.ok) {
+        if (response.status >= 500) {
+          throw new Error('Something went wrong. Please try again.')
+        }
+
+        let message = `Request failed (${response.status})`
+        try {
+          const body = await response.json()
+          message = typeof body.detail === 'string'
+            ? body.detail
+            : 'Please check the submitted information.'
+        } catch {
+          message = 'Please check the submitted information.'
+        }
+        throw new Error(message)
+      }
+      if (response.status === 204) return null
+      return response.json()
+    } finally {
+      setPendingRequests((count) => Math.max(0, count - 1))
+    }
+  }, [])
+
+  async function loginAdmin(event) {
+    event.preventDefault()
+    setToast(null)
+    setLoadingTask('Signing in')
+    setLoadingTarget('login')
+    try {
+      const body = await api('/auth/admin/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(login),
+      })
+      localStorage.setItem('admin_token', body.access_token)
+      setToken(body.access_token)
+    } catch (requestError) {
+      showToast('error', requestError.message)
+    } finally {
+      setLoadingTask('')
+      setLoadingTarget('')
+    }
+  }
+
+  const logout = useCallback(() => {
+    localStorage.removeItem('admin_token')
+    setToken('')
+    setEvents([])
+    setSelectedEventId('')
+    setKnownCandidates([])
+    setCandidateDirectoryLoaded(false)
+    setScoreDetails(null)
+  }, [])
+
+  const loadEvents = useCallback(async () => {
+    try {
+      const result = await api('/events', { headers })
+      setEvents(result)
+      if (!selectedEventId && result.length) setSelectedEventId(String(result[0].id))
+    } catch (requestError) {
+      if (requestError.message.toLowerCase().includes('token')) {
+        logout()
+      }
+      showToast('error', requestError.message)
+    }
+  }, [api, headers, logout, selectedEventId])
+
+  const loadEventDetails = useCallback(async (eventId) => {
+    try {
+      const [roles, people] = await Promise.all([
+        api(`/events/${eventId}/sub-events`, { headers }),
+        api(`/events/${eventId}/candidates`, { headers }),
+      ])
+      setSubEvents(roles)
+      setCandidates(people)
+    } catch (requestError) {
+      showToast('error', requestError.message)
+    }
+  }, [api, headers])
+
+  const loadCandidateDirectory = useCallback(async () => {
+    try {
+      setKnownCandidates(await api('/candidates', { headers }))
+      setCandidateDirectoryLoaded(true)
+    } catch (requestError) {
+      showToast('error', requestError.message)
+    }
+  }, [api, headers])
+
+  useEffect(() => {
+    if (token) void loadEvents()
+  }, [loadEvents, token])
+
+  useEffect(() => {
+    if (token && selectedEventId) void loadEventDetails(selectedEventId)
+  }, [loadEventDetails, selectedEventId, token])
+
+  async function createEvent(event) {
+    event.preventDefault()
+    setToast(null)
+    setLoadingTask('Creating event')
+    setLoadingTarget('event:create')
+    try {
+      const created = await api('/events', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ name: eventName }),
+      })
+      setEventName('')
+      showToast('success', 'Event created.')
+      await loadEvents()
+      setSelectedEventId(String(created.id))
+    } catch (requestError) {
+      showToast('error', requestError.message)
+    } finally {
+      setLoadingTask('')
+      setLoadingTarget('')
+    }
+  }
+
+  async function createSubEvent(event) {
+    event.preventDefault()
+    setToast(null)
+    setLoadingTask('Creating sub-event')
+    setLoadingTarget('subEvent:create')
+    try {
+      await api(`/events/${selectedEventId}/sub-events`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(subEvent),
+      })
+      setSubEvent({ title: '', job_description: '' })
+      showToast('success', 'Sub-event created.')
+      await loadEventDetails(selectedEventId)
+    } catch (requestError) {
+      showToast('error', requestError.message)
+    } finally {
+      setLoadingTask('')
+      setLoadingTarget('')
+    }
+  }
+
+  async function createCandidate(event) {
+    event.preventDefault()
+    setToast(null)
+    setLoadingTask('Adding candidate')
+    setLoadingTarget('candidate:create')
+    try {
+      const payload = {
+        sub_event_id: candidate.sub_event_id && candidate.sub_event_id !== 'auto'
+          ? Number(candidate.sub_event_id)
+          : null,
+        auto_assign_sub_event: candidate.sub_event_id === 'auto',
+      }
+      if (candidateMode === 'existing') {
+        payload.candidate_id = Number(candidate.candidate_id)
+      } else {
+        payload.name = candidate.name
+        payload.email = candidate.email
+        payload.phone = candidate.phone
+        payload.password = candidate.password
+      }
+      const created = await api(`/events/${selectedEventId}/candidates`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+      })
+      setCandidate({
+        candidate_id: '',
+        name: '',
+        email: '',
+        phone: '',
+        password: '',
+        sub_event_id: '',
+      })
+      showToast('success', `Candidate assigned. Interview ID: ${created.interview_id}`)
+      await loadEventDetails(selectedEventId)
+      if (candidateMode === 'new') await loadCandidateDirectory()
+    } catch (requestError) {
+      showToast('error', requestError.message)
+    } finally {
+      setLoadingTask('')
+      setLoadingTarget('')
+    }
+  }
+
+  function startEditing(type, item) {
+    setEditing({ type, id: item.id })
+    if (type === 'event') {
+      setEditDraft({ name: item.name })
+    } else if (type === 'subEvent') {
+      setEditDraft({ title: item.title, job_description: item.job_description })
+    } else {
+      setEditDraft({
+        name: item.name,
+        email: item.email,
+        phone: item.phone || '',
+        sub_event_id: item.auto_assign_sub_event
+          ? 'auto'
+          : item.sub_event_id
+            ? String(item.sub_event_id)
+            : '',
+        password: '',
+      })
+    }
+    setToast(null)
+  }
+
+  async function saveEdit(event) {
+    event.preventDefault()
+    setToast(null)
+    const loadingLabel = editing.type === 'subEvent'
+      ? 'Updating sub-event'
+      : editing.type === 'candidate'
+        ? 'Updating candidate'
+        : 'Updating event'
+    setLoadingTask(loadingLabel)
+    setLoadingTarget(`${editing.type}:${editing.id}`)
+    try {
+      let path
+      let payload = editDraft
+      let message
+      if (editing.type === 'event') {
+        path = `/events/${editing.id}`
+        message = 'Event updated.'
+      } else if (editing.type === 'subEvent') {
+        path = `/sub-events/${editing.id}`
+        message = 'Sub-event updated.'
+      } else {
+        path = `/candidates/${editing.id}`
+        payload = {
+          ...editDraft,
+          sub_event_id: editDraft.sub_event_id && editDraft.sub_event_id !== 'auto'
+            ? Number(editDraft.sub_event_id)
+            : null,
+          auto_assign_sub_event: editDraft.sub_event_id === 'auto',
+        }
+        if (!payload.password) delete payload.password
+        message = 'Candidate updated.'
+      }
+
+      await api(path, { method: 'PUT', headers, body: JSON.stringify(payload) })
+      showToast('success', message)
+      if (editing.type === 'event') {
+        await loadEvents()
+      } else {
+        await loadEventDetails(selectedEventId)
+        if (editing.type === 'candidate') await loadCandidateDirectory()
+      }
+      setEditing(null)
+    } catch (requestError) {
+      showToast('error', requestError.message)
+    } finally {
+      setLoadingTask('')
+      setLoadingTarget('')
+    }
+  }
+
+  async function deleteItem(type, item) {
+    const description = type === 'event'
+      ? 'This will permanently delete the event, its sub-events, assignments, and interview data. Candidate profiles remain available.'
+      : type === 'subEvent'
+        ? 'Candidates assigned to it will become unassigned.'
+        : 'This removes the candidate from this event and deletes this event assignment’s interview data. Their profile remains available.'
+    if (!window.confirm(`Delete "${item.name || item.title}"? ${description}`)) return
+
+    setToast(null)
+    const loadingLabel = type === 'subEvent'
+      ? 'Deleting sub-event'
+      : type === 'candidate'
+        ? 'Deleting candidate'
+        : 'Deleting event'
+    setLoadingTask(loadingLabel)
+    setLoadingTarget(`${type}:${item.id}`)
+    try {
+      const path = type === 'event'
+        ? `/events/${item.id}`
+        : type === 'subEvent'
+          ? `/sub-events/${item.id}`
+          : `/candidates/${item.id}`
+      await api(path, { method: 'DELETE', headers })
+
+      if (type === 'event') {
+        const remainingEvents = events.filter((event) => event.id !== item.id)
+        setEvents(remainingEvents)
+        setSelectedEventId(remainingEvents.length ? String(remainingEvents[0].id) : '')
+        if (!remainingEvents.length) {
+          setSubEvents([])
+          setCandidates([])
+        }
+      } else {
+        await loadEventDetails(selectedEventId)
+      }
+      showToast(
+        'success',
+        type === 'candidate'
+          ? 'Candidate removed from event.'
+          : `${type === 'subEvent' ? 'Sub-event' : 'Event'} deleted.`,
+      )
+    } catch (requestError) {
+      showToast('error', requestError.message)
+    } finally {
+      setLoadingTask('')
+      setLoadingTarget('')
+    }
+  }
+
+  async function uploadResume(candidateId, file) {
+    if (!file) return
+    setToast(null)
+    setLoadingTask('Parsing resume')
+    setLoadingTarget(`candidate:${candidateId}`)
+    try {
+      const form = new FormData()
+      form.append('resume', file)
+      const result = await api(`/candidates/${candidateId}/resume`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+        body: form,
+      })
+      const assignedSubEvent = subEvents.find(
+        (role) => role.id === result.sub_event_id,
+      )
+      if (
+        result.auto_assign_sub_event &&
+        assignedSubEvent &&
+        typeof result.resume_score === 'number'
+      ) {
+        showToast(
+          'success',
+          `Resume processed and assigned to ${assignedSubEvent.title} (${result.resume_score.toFixed(1)}%).`,
+        )
+      } else {
+        showToast('success', 'Resume uploaded and processed successfully.')
+      }
+      await loadEventDetails(selectedEventId)
+    } catch (requestError) {
+      showToast('error', requestError.message)
+    } finally {
+      setLoadingTask('')
+      setLoadingTarget('')
+    }
+  }
+
+  async function viewRoleScores(person) {
+    setToast(null)
+    setLoadingTask('Comparing resume with JDs')
+    setLoadingTarget(`scores:${person.id}`)
+    try {
+      const scores = await api(
+        `/events/${selectedEventId}/candidates/${person.id}/role-scores`,
+        { headers },
+      )
+      setScoreDetails({
+        candidateName: person.name,
+        eventName: events.find((item) => String(item.id) === selectedEventId)?.name,
+        scores,
+      })
+    } catch (requestError) {
+      showToast('error', requestError.message)
+    } finally {
+      setLoadingTask('')
+      setLoadingTarget('')
+    }
+  }
+
+  if (!token) {
+    return (
+      <main className="login-page">
+        <section className="login-card">
+          <div className="brand-mark">AI</div>
+          <p className="eyebrow">Admin portal</p>
+          <h1>AI Interview Portal</h1>
+          <p className="muted">Sign in to manage events and candidates.</p>
+          <Toast toast={toast} onDismiss={() => setToast(null)} />
+          <form onSubmit={loginAdmin}>
+            <label>
+              Email
+              <input
+                type="email"
+                value={login.email}
+                onChange={(event) => setLogin({ ...login, email: event.target.value })}
+                required
+              />
+            </label>
+            <label>
+              Password
+              <input
+                type="password"
+                value={login.password}
+                onChange={(event) => setLogin({ ...login, password: event.target.value })}
+                required
+              />
+            </label>
+            <button className="primary" type="submit" disabled={pendingRequests > 0}>
+              {loadingTarget === 'login' ? (
+                <span className="button-loader"><span className="loading-spinner" />Signing in…</span>
+              ) : 'Sign in'}
+            </button>
+          </form>
+        </section>
+      </main>
+    )
+  }
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
         <div>
-          <h1>Get started</h1>
-          <p>
-            Edit <code>src/App.jsx</code> and save to test <code>HMR</code>
-          </p>
+          <div className="brand"><span className="brand-mark">AI</span> Interview</div>
+          <nav>
+            <button className="nav-item active" type="button">Events</button>
+          </nav>
         </div>
-        <button
-          type="button"
-          className="counter"
-          onClick={() => setCount((count) => count + 1)}
-        >
-          Count is {count}
-        </button>
-      </section>
+        <button className="logout" type="button" onClick={logout}>Sign out</button>
+      </aside>
 
-      <div className="ticks"></div>
+      <main className="workspace" aria-busy={pendingRequests > 0}>
+        <header className="topbar">
+          <div>
+            <p className="eyebrow">Admin workspace</p>
+            <h1>Events</h1>
+          </div>
+        </header>
 
-      <section id="next-steps">
-        <div id="docs">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#documentation-icon"></use>
-          </svg>
-          <h2>Documentation</h2>
-          <p>Your questions, answered</p>
-          <ul>
-            <li>
-              <a href="https://vite.dev/" target="_blank">
-                <img className="logo" src={viteLogo} alt="" />
-                Explore Vite
-              </a>
-            </li>
-            <li>
-              <a href="https://react.dev/" target="_blank">
-                <img className="button-icon" src={reactLogo} alt="" />
-                Learn more
-              </a>
-            </li>
-          </ul>
-        </div>
-        <div id="social">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#social-icon"></use>
-          </svg>
-          <h2>Connect with us</h2>
-          <p>Join the Vite community</p>
-          <ul>
-            <li>
-              <a href="https://github.com/vitejs/vite" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#github-icon"></use>
-                </svg>
-                GitHub
-              </a>
-            </li>
-            <li>
-              <a href="https://chat.vite.dev/" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#discord-icon"></use>
-                </svg>
-                Discord
-              </a>
-            </li>
-            <li>
-              <a href="https://x.com/vite_js" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#x-icon"></use>
-                </svg>
-                X.com
-              </a>
-            </li>
-            <li>
-              <a href="https://bsky.app/profile/vite.dev" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#bluesky-icon"></use>
-                </svg>
-                Bluesky
-              </a>
-            </li>
-          </ul>
-        </div>
-      </section>
+        <Toast toast={toast} onDismiss={() => setToast(null)} />
 
-      <div className="ticks"></div>
-      <section id="spacer"></section>
-    </>
+        <section className="control-row">
+          <label className="event-select">
+            Active event
+            <select
+              value={selectedEventId}
+              disabled={pendingRequests > 0}
+              onChange={(event) => {
+                setSelectedEventId(event.target.value)
+                setSubEvents([])
+                setCandidates([])
+              }}
+            >
+              <option value="">
+                {pendingRequests > 0 && !events.length ? 'Loading events…' : 'Select an event'}
+              </option>
+              {events.map((item) => (
+                <option key={item.id} value={item.id}>{item.name}</option>
+              ))}
+            </select>
+          </label>
+          <form className="inline-form" onSubmit={createEvent}>
+            <input
+              value={eventName}
+              onChange={(event) => setEventName(event.target.value)}
+              placeholder="New event name"
+              required
+            />
+            <button className="primary" type="submit" disabled={pendingRequests > 0}>
+              {loadingTarget === 'event:create' ? (
+                <span className="button-loader"><span className="loading-spinner" />Creating event…</span>
+              ) : 'Create event'}
+            </button>
+          </form>
+          {events.find((item) => String(item.id) === selectedEventId) && (
+            <div className="item-actions">
+              <button
+                className="action-button"
+                type="button"
+                disabled={pendingRequests > 0}
+                onClick={() => startEditing('event', events.find((item) => String(item.id) === selectedEventId))}
+              >
+                {loadingTarget === `event:${selectedEventId}` && loadingTask === 'Updating event' ? (
+                  <span className="button-loader"><span className="loading-spinner" />Updating event…</span>
+                ) : 'Edit event'}
+              </button>
+              <button
+                className="action-button danger"
+                type="button"
+                disabled={pendingRequests > 0}
+                onClick={() => deleteItem('event', events.find((item) => String(item.id) === selectedEventId))}
+              >
+                {loadingTarget === `event:${selectedEventId}` && loadingTask === 'Deleting event' ? (
+                  <span className="button-loader"><span className="loading-spinner" />Deleting event…</span>
+                ) : 'Delete'}
+              </button>
+            </div>
+          )}
+        </section>
+
+        {selectedEventId && (
+          <div className="dashboard-grid">
+            <section className="panel">
+              <div className="panel-header">
+                <div>
+                  <p className="eyebrow">Roles</p>
+                  <h2>Sub-events</h2>
+                </div>
+                <span className="count">{subEvents.length}</span>
+              </div>
+              <form className="stacked-form" onSubmit={createSubEvent}>
+                <input
+                  value={subEvent.title}
+                  onChange={(event) => setSubEvent({ ...subEvent, title: event.target.value })}
+                  placeholder="Role title"
+                  required
+                />
+                <textarea
+                  value={subEvent.job_description}
+                  onChange={(event) => setSubEvent({ ...subEvent, job_description: event.target.value })}
+                  placeholder="Job description"
+                  rows="4"
+                  required
+                />
+                <button className="secondary" type="submit" disabled={pendingRequests > 0}>
+                  {loadingTarget === 'subEvent:create' ? (
+                    <span className="button-loader"><span className="loading-spinner" />Creating…</span>
+                  ) : 'Add sub-event'}
+                </button>
+              </form>
+              <div className="list">
+                {subEvents.map((role) => (
+                  <article className="list-item" key={role.id}>
+                    <div className="list-item-heading">
+                      <strong>{role.title}</strong>
+                      <div className="item-actions">
+                        <button className="action-button" type="button" disabled={pendingRequests > 0} onClick={() => startEditing('subEvent', role)}>
+                          {loadingTarget === `subEvent:${role.id}` && loadingTask === 'Updating sub-event' ? (
+                            <span className="button-loader"><span className="loading-spinner" />Updating…</span>
+                          ) : 'Edit'}
+                        </button>
+                        <button className="action-button danger" type="button" disabled={pendingRequests > 0} onClick={() => deleteItem('subEvent', role)}>
+                          {loadingTarget === `subEvent:${role.id}` && loadingTask === 'Deleting sub-event' ? (
+                            <span className="button-loader"><span className="loading-spinner" />Deleting…</span>
+                          ) : 'Delete'}
+                        </button>
+                      </div>
+                    </div>
+                    <p>{role.job_description}</p>
+                  </article>
+                ))}
+                {!subEvents.length && (
+                  <p className="empty">
+                    {pendingRequests > 0 ? (
+                      <span className="button-loader"><span className="loading-spinner" />Loading sub-events…</span>
+                    ) : 'No sub-events yet.'}
+                  </p>
+                )}
+              </div>
+            </section>
+
+            <section className="panel">
+              <div className="panel-header">
+                <div>
+                  <p className="eyebrow">Talent</p>
+                  <h2>Candidates</h2>
+                </div>
+                <span className="count">{candidates.length}</span>
+              </div>
+              <form className="stacked-form candidate-form" onSubmit={createCandidate}>
+                <select
+                  aria-label="Candidate action"
+                  value={candidateMode}
+                  onChange={(event) => {
+                    const mode = event.target.value
+                    setCandidateMode(mode)
+                    if (mode === 'existing' && !candidateDirectoryLoaded) {
+                      void loadCandidateDirectory()
+                    }
+                  }}
+                >
+                  <option value="new">Create new candidate</option>
+                  <option value="existing" disabled={candidateDirectoryLoaded && !availableCandidates.length}>
+                    Select existing candidate
+                  </option>
+                </select>
+                {candidateMode === 'existing' ? (
+                  <select
+                    aria-label="Existing candidate"
+                    value={candidate.candidate_id}
+                    onChange={(event) => setCandidate({ ...candidate, candidate_id: event.target.value })}
+                    required
+                  >
+                    <option value="">
+                      {pendingRequests > 0 && !candidateDirectoryLoaded ? 'Loading candidates…' : 'Choose a candidate'}
+                    </option>
+                    {availableCandidates.map((profile) => (
+                      <option key={profile.id} value={profile.id}>
+                        {profile.name} — {profile.email}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <>
+                    <input
+                      value={candidate.name}
+                      onChange={(event) => setCandidate({ ...candidate, name: event.target.value })}
+                      placeholder="Candidate name"
+                      required
+                    />
+                    <input
+                      type="email"
+                      value={candidate.email}
+                      onChange={(event) => setCandidate({ ...candidate, email: event.target.value })}
+                      placeholder="Email"
+                      required
+                    />
+                    <input
+                      value={candidate.phone}
+                      onChange={(event) => setCandidate({ ...candidate, phone: event.target.value })}
+                      placeholder="Phone"
+                    />
+                    <input
+                      type="password"
+                      value={candidate.password}
+                      onChange={(event) => setCandidate({ ...candidate, password: event.target.value })}
+                      placeholder="Candidate password"
+                      required
+                    />
+                    <small className="form-hint">
+                      This password is shared across the candidate’s event interview IDs.
+                    </small>
+                  </>
+                )}
+                <select
+                  value={candidate.sub_event_id}
+                  onChange={(event) => setCandidate({ ...candidate, sub_event_id: event.target.value })}
+                >
+                  <option value="">Assign sub-event later</option>
+                  <option value="auto">Auto-assign best match from resume</option>
+                  {subEvents.map((role) => (
+                    <option key={role.id} value={role.id}>{role.title}</option>
+                  ))}
+                </select>
+                <button className="secondary" type="submit" disabled={pendingRequests > 0}>
+                  {loadingTarget === 'candidate:create' ? (
+                    <span className="button-loader"><span className="loading-spinner" />Adding…</span>
+                  ) : candidateMode === 'existing' ? 'Assign candidate' : 'Create and assign'}
+                </button>
+              </form>
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Candidate</th>
+                      <th>Sub-event</th>
+                      <th>Status</th>
+                      <th>Resume score</th>
+                      <th>Skills</th>
+                      <th>Resume</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {candidates.map((person) => (
+                      <tr key={person.id}>
+                        <td>
+                          <strong>{person.name}</strong>
+                          <small>{person.email}</small>
+                        </td>
+                        <td>
+                          {person.sub_event_id
+                            ? subEvents.find((role) => role.id === person.sub_event_id)?.title || 'Assigned'
+                            : person.auto_assign_sub_event
+                              ? person.resume_path
+                                ? 'No matching role'
+                                : 'Auto-assign on resume'
+                              : 'Unassigned'}
+                        </td>
+                        <td><span className="status">{person.status}</span></td>
+                        <td>{typeof person.resume_score === 'number' ? `${person.resume_score.toFixed(1)}%` : 'Not scored'}</td>
+                        <td>{person.skills?.length ? person.skills.join(', ') : '—'}</td>
+                        <td>
+                          <label className="upload-button">
+                            {loadingTarget === `candidate:${person.id}` && loadingTask === 'Parsing resume' ? (
+                              <span className="button-loader"><span className="loading-spinner" />Parsing resume…</span>
+                            ) : person.resume_path ? 'Replace resume' : 'Upload resume'}
+                            <input
+                              type="file"
+                              accept=".pdf,.docx"
+                              disabled={pendingRequests > 0}
+                              onChange={(event) => uploadResume(person.id, event.target.files[0])}
+                            />
+                          </label>
+                        </td>
+                        <td>
+                          <div className="item-actions">
+                            <button
+                              className="action-button"
+                              type="button"
+                              disabled={pendingRequests > 0}
+                              onClick={() => viewRoleScores(person)}
+                            >
+                              {loadingTarget === `scores:${person.id}` ? (
+                                <span className="button-loader"><span className="loading-spinner" />Scoring…</span>
+                              ) : 'View JD scores'}
+                            </button>
+                            <button className="action-button" type="button" disabled={pendingRequests > 0} onClick={() => startEditing('candidate', person)}>
+                              {loadingTarget === `candidate:${person.id}` && loadingTask === 'Updating candidate' ? (
+                                <span className="button-loader"><span className="loading-spinner" />Updating…</span>
+                              ) : 'Edit'}
+                            </button>
+                            <button className="action-button danger" type="button" disabled={pendingRequests > 0} onClick={() => deleteItem('candidate', person)}>
+                              {loadingTarget === `candidate:${person.id}` && loadingTask === 'Deleting candidate' ? (
+                                <span className="button-loader"><span className="loading-spinner" />Deleting…</span>
+                              ) : 'Delete'}
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {!candidates.length && (
+                  <p className="empty table-empty">
+                    {pendingRequests > 0 ? (
+                      <span className="button-loader"><span className="loading-spinner" />Loading candidates…</span>
+                    ) : 'No candidates yet.'}
+                  </p>
+                )}
+              </div>
+            </section>
+          </div>
+        )}
+        {scoreDetails && (
+          <div className="modal-backdrop" onMouseDown={() => !pendingRequests && setScoreDetails(null)}>
+            <section
+              className="edit-modal score-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="score-title"
+              onMouseDown={(event) => event.stopPropagation()}
+            >
+              <h2 id="score-title">Resume match scores</h2>
+              <p className="score-subtitle">
+                {scoreDetails.candidateName}
+                {scoreDetails.eventName ? ` · ${scoreDetails.eventName}` : ''}
+              </p>
+              <div className="score-list">
+                {scoreDetails.scores.map((score) => (
+                  <article className="score-role" key={score.sub_event_id}>
+                    <div>
+                      <strong>{score.sub_event_title}</strong>
+                      {score.is_assigned && <span className="assigned-role">Assigned role</span>}
+                      <p>{score.job_description}</p>
+                    </div>
+                    <strong className="score-value">{score.resume_score.toFixed(1)}%</strong>
+                  </article>
+                ))}
+                {!scoreDetails.scores.length && (
+                  <p className="empty">There are no sub-events to score for this event.</p>
+                )}
+              </div>
+              <div className="modal-actions score-modal-actions">
+                <button className="action-button" type="button" onClick={() => setScoreDetails(null)}>Close</button>
+              </div>
+            </section>
+          </div>
+        )}
+        {editing && (
+          <div className="modal-backdrop" onMouseDown={() => !pendingRequests && setEditing(null)}>
+            <section
+              className="edit-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="edit-title"
+              onMouseDown={(event) => event.stopPropagation()}
+            >
+              <h2 id="edit-title">
+                Edit {editing.type === 'subEvent' ? 'sub-event' : editing.type}
+              </h2>
+              <form className="stacked-form" onSubmit={saveEdit}>
+                {editing.type === 'event' && (
+                  <label>
+                    Event name
+                    <input
+                      value={editDraft.name}
+                      onChange={(event) => setEditDraft({ ...editDraft, name: event.target.value })}
+                      required
+                    />
+                  </label>
+                )}
+                {editing.type === 'subEvent' && (
+                  <>
+                    <label>
+                      Role title
+                      <input
+                        value={editDraft.title}
+                        onChange={(event) => setEditDraft({ ...editDraft, title: event.target.value })}
+                        required
+                      />
+                    </label>
+                    <label>
+                      Job description
+                      <textarea
+                        value={editDraft.job_description}
+                        onChange={(event) => setEditDraft({ ...editDraft, job_description: event.target.value })}
+                        rows="5"
+                        required
+                      />
+                    </label>
+                  </>
+                )}
+                {editing.type === 'candidate' && (
+                  <>
+                    <label>
+                      Name
+                      <input
+                        value={editDraft.name}
+                        onChange={(event) => setEditDraft({ ...editDraft, name: event.target.value })}
+                        required
+                      />
+                    </label>
+                    <label>
+                      Email
+                      <input
+                        type="email"
+                        value={editDraft.email}
+                        onChange={(event) => setEditDraft({ ...editDraft, email: event.target.value })}
+                        required
+                      />
+                    </label>
+                    <label>
+                      Phone
+                      <input
+                        value={editDraft.phone}
+                        onChange={(event) => setEditDraft({ ...editDraft, phone: event.target.value })}
+                      />
+                    </label>
+                    <label>
+                      Sub-event
+                      <select
+                        value={editDraft.sub_event_id}
+                        onChange={(event) => setEditDraft({ ...editDraft, sub_event_id: event.target.value })}
+                      >
+                        <option value="">Unassigned</option>
+                        <option value="auto">Auto-assign best match from resume</option>
+                        {subEvents.map((role) => (
+                          <option key={role.id} value={role.id}>{role.title}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label>
+                      Reset password (optional)
+                      <input
+                        type="password"
+                        value={editDraft.password}
+                        onChange={(event) => setEditDraft({ ...editDraft, password: event.target.value })}
+                        minLength="12"
+                        autoComplete="new-password"
+                      />
+                    </label>
+                  </>
+                )}
+                <div className="modal-actions">
+                  <button className="action-button" type="button" disabled={pendingRequests > 0} onClick={() => setEditing(null)}>Cancel</button>
+                  <button className="primary" type="submit" disabled={pendingRequests > 0}>
+                    {loadingTarget === `${editing.type}:${editing.id}` ? (
+                      <span className="button-loader"><span className="loading-spinner" />{loadingTask}…</span>
+                    ) : 'Save changes'}
+                  </button>
+                </div>
+              </form>
+            </section>
+          </div>
+        )}
+      </main>
+    </div>
   )
 }
 

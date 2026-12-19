@@ -14,3 +14,22 @@ For backend development without Docker:
 uv sync --group dev
 uv run pytest
 ```
+
+Create a root `.env` from `../.env.example`, configure `DATABASE_URL`, and initialize the schema plus the first admin account:
+
+```powershell
+uv sync --group dev
+uv run python initialize_db.py
+```
+
+The script applies all Alembic migrations and prompts for admin credentials. It stores only a password hash and does not reset an existing admin account.
+
+## Event and candidate endpoints
+
+Admins can list/create/update/delete events, manage sub-events, and manage candidates through the `/events`, `/sub-events`, and `/candidates` routes. Candidate profiles are organization-wide and can be assigned to multiple events; every event assignment gets a distinct interview ID and its own resume and score. `GET /events/{event_id}/candidates/{assignment_id}/role-scores` returns the assignment's full-resume score against every sub-event JD in that event. Removing a candidate from an event deletes that assignment, its resume file, and its stored resume embedding, but keeps the shared profile.
+
+## Resume upload
+
+`POST /candidates/{assignment_id}/resume` accepts a PDF or DOCX multipart file. It stores the file locally, extracts text, and writes structured extracted skills to the event assignment.
+
+When an assignment is set to auto-assign, the resume workflow uses a resume-parsing agent followed by a role-assigning agent. The role agent scores the full resume against every sub-event JD in that event and selects the highest-scoring role. Manual assignments are scored against their selected role only.
