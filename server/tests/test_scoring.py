@@ -9,7 +9,7 @@ import models
 from auth import get_db, hash_password
 from database import Base
 from main import app
-from scoring import cosine_similarity, embed_text, resume_score
+from scoring import cosine_similarity, embed_text, embedding_match_score, resume_score
 
 
 engine = create_engine(
@@ -111,7 +111,7 @@ def test_cosine_similarity_and_resume_score_are_bounded():
     same = embed_text("Python FastAPI")
     unrelated = embed_text("React JavaScript")
     assert cosine_similarity(first, same) > cosine_similarity(first, unrelated)
-    score = resume_score(["Python", "FastAPI"], "Python FastAPI backend")
+    score = resume_score("Python FastAPI", "Python FastAPI backend")
     assert 0.0 <= score <= 100.0
 
 
@@ -126,7 +126,7 @@ def test_sub_event_mapping_and_ranking():
             )
         ).id
         candidate.resume_score = resume_score(
-            candidate.skills,
+            "Python FastAPI PostgreSQL Docker",
             "Python FastAPI PostgreSQL Docker",
         )
         db.commit()
@@ -140,3 +140,70 @@ def test_sub_event_mapping_and_ranking():
     assert ranking.json()[0]["name"] == "Scored Candidate"
     assert ranking.json()[0]["sub_event_title"] == "Python Engineer"
     assert ranking.json()[0]["resume_score"] >= 50.0
+
+
+def test_role_scores_cover_event_jds_and_mark_assigned_role():
+    resume_embedding = embed_text("Python FastAPI PostgreSQL Docker")
+    with Session(engine) as db:
+        assignment = db.get(models.CandidateAssignment, candidate_id)
+        assignment.resume_embedding = resume_embedding
+        assignment.sub_event_id = db.scalar(
+            select(models.SubEvent).where(
+                models.SubEvent.title == "Python Engineer"
+            )
+        ).id
+        candidate = db.get(models.Candidate, assignment.candidate_id)
+        other_event = models.Event(
+            org_id=candidate.org_id,
+            name="Other Event",
+        )
+        db.add(other_event)
+        db.commit()
+        other_event_id = other_event.id
+        roles = db.scalars(
+            select(models.SubEvent).where(
+                models.SubEvent.event_id == event_id
+            )
+        ).all()
+        expected_scores = {
+            role.title: embedding_match_score(
+                resume_embedding,
+                role.jd_embedding,
+            )
+            for role in roles
+        }
+
+    headers = admin_headers()
+    response = client.get(
+        f"/events/{event_id}/candidates/{candidate_id}/role-scores",
+        headers=headers,
+    )
+    assert response.status_code == 200
+    results = response.json()
+    assert len(results) == 2
+    assert [result["resume_score"] for result in results] == sorted(
+        [result["resume_score"] for result in results],
+        reverse=True,
+    )
+    results_by_title = {result["sub_event_title"]: result for result in results}
+    assert set(results_by_title) == {"Python Engineer", "Frontend Engineer"}
+    assert results_by_title["Python Engineer"]["is_assigned"] is True
+    assert results_by_title["Frontend Engineer"]["is_assigned"] is False
+    for title, result in results_by_title.items():
+        assert result["resume_score"] == pytest.approx(expected_scores[title])
+        assert result["job_description"]
+
+    wrong_event_response = client.get(
+        f"/events/{other_event_id}/candidates/{candidate_id}/role-scores",
+        headers=headers,
+    )
+    assert wrong_event_response.status_code == 404
+
+
+def test_role_scores_require_full_resume_embedding():
+    response = client.get(
+        f"/events/{event_id}/candidates/{candidate_id}/role-scores",
+        headers=admin_headers(),
+    )
+    assert response.status_code == 409
+    assert "re-upload the resume" in response.json()["detail"]

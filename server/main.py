@@ -21,9 +21,11 @@ from auth import (
     verify_password,
 )
 from models import Admin, Candidate, CandidateAssignment, Event, SubEvent
-from resume import extract_resume_text, extract_skills
-from scoring import cosine_similarity, embed_text, resume_score
+from resume import extract_resume_text
+from scoring import embed_text
 from sqlalchemy.orm import Session
+
+from agents import ResumeProcessingWorkflow, RoleAssigningAgent
 
 app = FastAPI(title="AI Interview Portal", version="0.1.0")
 
@@ -152,6 +154,7 @@ class SubEventResponse(BaseModel):
 class CandidateCreate(BaseModel):
     candidate_id: int | None = None
     sub_event_id: int | None = None
+    auto_assign_sub_event: bool = False
     name: str | None = None
     email: EmailStr | None = None
     phone: str | None = None
@@ -161,6 +164,7 @@ class CandidateCreate(BaseModel):
 
 class CandidateUpdate(BaseModel):
     sub_event_id: int | None = None
+    auto_assign_sub_event: bool | None = None
     name: str | None = None
     email: EmailStr | None = None
     phone: str | None = None
@@ -174,6 +178,7 @@ class CandidateResponse(BaseModel):
     candidate_id: int
     event_id: int
     sub_event_id: int | None = None
+    auto_assign_sub_event: bool = False
     name: str
     email: str
     phone: str | None = None
@@ -193,9 +198,20 @@ class CandidateDirectoryResponse(BaseModel):
     phone: str | None = None
 
 
+class CandidateRoleScoreResponse(BaseModel):
+    sub_event_id: int
+    sub_event_title: str
+    job_description: str
+    resume_score: float
+    is_assigned: bool
+
+
 class ResumeUploadResponse(BaseModel):
     candidate_id: int
     assignment_id: int
+    sub_event_id: int | None = None
+    resume_score: float | None = None
+    auto_assign_sub_event: bool
     skills: list[str]
     resume_path: str
     status: str
@@ -248,6 +264,27 @@ def get_org_candidate_assignment(
     return assignment
 
 
+def get_stored_resume_path(resume_path: str | None) -> Path | None:
+    if resume_path is None:
+        return None
+
+    storage_root = Path(os.getenv("RESUME_STORAGE_DIR", "storage/resumes")).resolve()
+    stored_path = Path(resume_path).resolve()
+    try:
+        relative_path = stored_path.relative_to(storage_root)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Resume path is outside the configured storage directory",
+        ) from exc
+    if relative_path == Path("."):
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Resume path does not identify a file",
+        )
+    return stored_path
+
+
 def candidate_assignment_response(
     assignment: CandidateAssignment,
     candidate: Candidate,
@@ -257,6 +294,7 @@ def candidate_assignment_response(
         candidate_id=candidate.id,
         event_id=assignment.event_id,
         sub_event_id=assignment.sub_event_id,
+        auto_assign_sub_event=assignment.auto_assign_sub_event,
         name=candidate.name,
         email=candidate.email,
         phone=candidate.phone,
@@ -423,6 +461,12 @@ def create_candidate(
     admin = get_admin(db, principal)
     get_org_event(db, event_id, admin)
 
+    if payload.auto_assign_sub_event and payload.sub_event_id is not None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Choose either automatic assignment or a specific sub-event",
+        )
+
     if payload.candidate_id is not None:
         candidate = get_org_candidate(db, payload.candidate_id, admin)
     else:
@@ -476,6 +520,7 @@ def create_candidate(
         candidate_id=candidate.id,
         event_id=event_id,
         sub_event_id=payload.sub_event_id,
+        auto_assign_sub_event=payload.auto_assign_sub_event,
         interview_id=interview_id,
     )
     db.add(assignment)
@@ -520,6 +565,58 @@ def list_candidates(
     return [
         candidate_assignment_response(assignment, candidate)
         for assignment, candidate in assignments
+    ]
+
+
+@app.get(
+    "/events/{event_id}/candidates/{assignment_id}/role-scores",
+    response_model=list[CandidateRoleScoreResponse],
+)
+def list_candidate_role_scores(
+    event_id: int,
+    assignment_id: int,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_admin),
+):
+    admin = get_admin(db, principal)
+    get_org_event(db, event_id, admin)
+    assignment = db.get(CandidateAssignment, assignment_id)
+    if assignment is None or assignment.event_id != event_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Candidate assignment not found",
+        )
+    if assignment.resume_embedding is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Upload or re-upload the resume to calculate JD scores",
+        )
+
+    sub_events = db.scalars(
+        select(SubEvent)
+        .where(SubEvent.event_id == event_id)
+        .order_by(SubEvent.id)
+    ).all()
+    scored_roles = RoleAssigningAgent().score_roles(
+        assignment.resume_embedding,
+        sub_events,
+    )
+    scored_roles.sort(
+        key=lambda result: (
+            -result.score,
+            result.sub_event.title.casefold(),
+            result.sub_event.id,
+        )
+    )
+    return [
+        CandidateRoleScoreResponse(
+            sub_event_id=result.sub_event.id,
+            sub_event_title=result.sub_event.title,
+            job_description=result.sub_event.job_description,
+            resume_score=result.score,
+            is_assigned=result.sub_event.id == assignment.sub_event_id,
+        )
+        for result in scored_roles
     ]
 
 
@@ -597,6 +694,9 @@ def update_candidate(
     candidate = get_org_candidate(db, assignment.candidate_id, admin)
 
     changes = payload.model_dump(exclude_unset=True)
+    assignment_settings_changed = (
+        "auto_assign_sub_event" in changes or "sub_event_id" in changes
+    )
     if not changes.get("name", candidate.name) or not changes.get(
         "email", candidate.email
     ):
@@ -604,7 +704,26 @@ def update_candidate(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Candidate name and email cannot be empty",
         )
-    sub_event_id = changes.pop("sub_event_id", assignment.sub_event_id)
+    auto_assign_sub_event = changes.pop(
+        "auto_assign_sub_event",
+        assignment.auto_assign_sub_event,
+    )
+    if auto_assign_sub_event is None:
+        auto_assign_sub_event = assignment.auto_assign_sub_event
+    if auto_assign_sub_event:
+        requested_sub_event_id = changes.pop("sub_event_id", None)
+        if requested_sub_event_id is not None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Choose either automatic assignment or a specific sub-event",
+            )
+        sub_event_id = (
+            assignment.sub_event_id
+            if assignment.auto_assign_sub_event
+            else None
+        )
+    else:
+        sub_event_id = changes.pop("sub_event_id", assignment.sub_event_id)
     if sub_event_id is not None:
         sub_event = get_org_sub_event(db, sub_event_id, admin)
         if sub_event.event_id != assignment.event_id:
@@ -633,6 +752,36 @@ def update_candidate(
     for field, value in changes.items():
         setattr(candidate, field, value)
     assignment.sub_event_id = sub_event_id
+    assignment.auto_assign_sub_event = auto_assign_sub_event
+    if assignment_settings_changed and assignment.resume_path:
+        if assignment.resume_embedding is None:
+            assignment.resume_score = None
+        else:
+            sub_events = db.scalars(
+                select(SubEvent)
+                .where(SubEvent.event_id == assignment.event_id)
+                .order_by(SubEvent.id)
+            ).all()
+            roles_to_score = (
+                sub_events
+                if assignment.auto_assign_sub_event
+                else [
+                    role
+                    for role in sub_events
+                    if role.id == assignment.sub_event_id
+                ]
+            )
+            role_assignment = RoleAssigningAgent().run(
+                assignment.resume_embedding,
+                roles_to_score,
+            )
+            assignment.resume_score = role_assignment.score
+            if assignment.auto_assign_sub_event:
+                assignment.sub_event_id = (
+                    role_assignment.sub_event.id
+                    if role_assignment.sub_event is not None
+                    else None
+                )
 
     try:
         db.commit()
@@ -655,8 +804,17 @@ def delete_candidate(
 ):
     admin = get_admin(db, principal)
     assignment = get_org_candidate_assignment(db, assignment_id, admin)
+    stored_resume_path = get_stored_resume_path(assignment.resume_path)
     db.delete(assignment)
     db.commit()
+    if stored_resume_path is not None:
+        try:
+            stored_resume_path.unlink(missing_ok=True)
+        except OSError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Assignment deleted, but its resume file could not be removed",
+            ) from exc
 
 
 @app.post("/candidates/{assignment_id}/resume", response_model=ResumeUploadResponse)
@@ -684,8 +842,18 @@ async def upload_candidate_resume(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
+    sub_events = db.scalars(
+        select(SubEvent)
+        .where(SubEvent.event_id == assignment.event_id)
+        .order_by(SubEvent.id)
+    ).all()
     try:
-        extracted = extract_skills(text)
+        result = ResumeProcessingWorkflow().run(
+            text,
+            sub_events,
+            auto_assign_sub_event=assignment.auto_assign_sub_event,
+            selected_sub_event_id=assignment.sub_event_id,
+        )
     except httpx.HTTPStatusError as exc:
         provider_detail = exc.response.text[:500] or "No response details"
         raise HTTPException(
@@ -704,28 +872,16 @@ async def upload_candidate_resume(
     stored_path.write_bytes(content)
 
     assignment.resume_path = str(stored_path).replace("\\", "/")
-    assignment.skills = sorted(set(extracted.skills), key=str.casefold)
+    assignment.skills = sorted(set(result.skills), key=str.casefold)
+    assignment.resume_embedding = result.resume_embedding
     assignment.status = "resume_processed"
-
-    sub_events = db.scalars(
-        select(SubEvent).where(SubEvent.event_id == assignment.event_id)
-    ).all()
-    skill_embedding = embed_text(" ".join(assignment.skills))
-    best_sub_event = None
-    best_score = -1.0
-    for sub_event in sub_events:
-        jd_embedding = sub_event.jd_embedding or embed_text(
-            f"{sub_event.title} {sub_event.job_description}"
-        )
-        score = cosine_similarity(skill_embedding, list(jd_embedding))
-        if score > best_score:
-            best_sub_event = sub_event
-            best_score = score
-    if best_sub_event is not None:
-        assignment.sub_event_id = best_sub_event.id
-        assignment.resume_score = resume_score(
-            assignment.skills,
-            f"{best_sub_event.title} {best_sub_event.job_description}",
+    role_assignment = result.role_assignment
+    assignment.resume_score = role_assignment.score
+    if assignment.auto_assign_sub_event:
+        assignment.sub_event_id = (
+            role_assignment.sub_event.id
+            if role_assignment.sub_event is not None
+            else None
         )
     db.commit()
     db.refresh(assignment)
@@ -733,6 +889,9 @@ async def upload_candidate_resume(
     return ResumeUploadResponse(
         candidate_id=candidate.id,
         assignment_id=assignment.id,
+        sub_event_id=assignment.sub_event_id,
+        resume_score=assignment.resume_score,
+        auto_assign_sub_event=assignment.auto_assign_sub_event,
         skills=assignment.skills,
         resume_path=assignment.resume_path,
         status=assignment.status,

@@ -95,6 +95,7 @@ Set `JWT_SECRET` and optionally `JWT_EXPIRATION_MINUTES` before starting the API
 - `GET/POST /events/{event_id}/sub-events`
 - `PUT/DELETE /sub-events/{sub_event_id}`
 - `POST/GET /events/{event_id}/candidates`
+- `GET /events/{event_id}/candidates/{assignment_id}/role-scores`
 - `GET /candidates` (organization-wide candidate directory)
 - `GET /candidates/{assignment_id}`
 
@@ -114,8 +115,12 @@ Resumes are limited to 10 MB. The default `LLM_MODE=mock` extracts known technic
 ## Resume scoring
 
 - Sub-event job descriptions are embedded automatically when created or updated.
-- Resume skills are embedded in mock mode using a deterministic 384-dimensional local representation.
-- The upload flow maps the event assignment to the closest sub-event and stores a 0–100 resume score for that event.
+- Full extracted resume text and each job description are embedded using a deterministic 384-dimensional local representation; cosine similarity produces the resume score.
+- After upgrading to this scoring model, re-upload existing resumes to replace legacy skill-only scores with full-resume scores.
+- When automatic assignment is selected, the resume workflow compares the full resume with every sub-event JD and assigns the highest-scoring role. Otherwise, it scores only the manually selected role.
+- Resume processing uses a `ResumeParsingAgent` followed by a `RoleAssigningAgent`; role scoring is deterministic and does not make an additional LLM call.
+- Scores are 0–100 and specific to the event assignment.
+- Admins can choose **View JD scores** on a candidate row to see the resume score for every sub-event in the selected event and which role is currently assigned.
 - `GET /events/{event_id}/candidates/ranking` returns candidates highest score first.
 - Optional `sub_event_id` filtering is supported on the ranking endpoint.
 

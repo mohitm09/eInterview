@@ -33,9 +33,20 @@ def cosine_similarity(left: list[float], right: list[float]) -> float:
     return sum(a * b for a, b in zip(left, right)) / denominator
 
 
-def resume_score(skills: list[str], job_description: str) -> float:
-    if not skills:
+def embedding_match_score(
+    resume_embedding: list[float],
+    job_description_embedding: list[float],
+) -> float:
+    if not any(resume_embedding) or not any(job_description_embedding):
         return 0.0
-    skill_text = " ".join(skills)
-    similarity = cosine_similarity(embed_text(skill_text), embed_text(job_description))
+    similarity = cosine_similarity(resume_embedding, job_description_embedding)
     return round(max(0.0, min(1.0, (similarity + 1.0) / 2.0)) * 100.0, 2)
+
+
+def resume_score(resume_text: str, job_description: str) -> float:
+    if not resume_text.strip() or not job_description.strip():
+        return 0.0
+    return embedding_match_score(
+        embed_text(resume_text),
+        embed_text(job_description),
+    )

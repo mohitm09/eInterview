@@ -1,4 +1,5 @@
 from io import BytesIO
+from pathlib import Path
 
 import pytest
 from docx import Document
@@ -14,6 +15,7 @@ from auth import get_db, hash_password
 from database import Base
 from main import app
 from resume import extract_resume_text, extract_skills, mock_extract_skills
+from scoring import resume_score
 
 
 engine = create_engine(
@@ -156,10 +158,186 @@ def test_resume_upload_updates_candidate():
     assert body["status"] == "resume_processed"
     assert body["skills"] == ["Docker", "PostgreSQL", "Python", "React"]
     assert body["resume_path"].endswith(".docx")
+    assert body["sub_event_id"] is None
+    assert body["resume_score"] is None
+    assert body["auto_assign_sub_event"] is False
 
     detail = client.get(f"/candidates/{candidate_id}", headers=admin_headers())
     assert detail.status_code == 200
     assert detail.json()["skills"] == body["skills"]
+
+
+def test_auto_assignment_selects_sub_event_with_highest_resume_score():
+    resume_text = "Python, FastAPI, PostgreSQL and Docker experience."
+    with Session(engine) as db:
+        assignment = db.get(models.CandidateAssignment, candidate_id)
+        assignment.auto_assign_sub_event = True
+        roles = [
+            models.SubEvent(
+                event_id=assignment.event_id,
+                title="Backend Engineer",
+                job_description="Python FastAPI PostgreSQL Docker",
+            ),
+            models.SubEvent(
+                event_id=assignment.event_id,
+                title="Frontend Engineer",
+                job_description="React JavaScript TypeScript CSS",
+            ),
+        ]
+        db.add_all(roles)
+        db.flush()
+        expected_role = max(
+            roles,
+            key=lambda role: (
+                resume_score(resume_text, f"{role.title} {role.job_description}"),
+                -role.id,
+            ),
+        )
+        expected_role_id = expected_role.id
+        expected_role_jd = f"{expected_role.title} {expected_role.job_description}"
+        expected_score = resume_score(resume_text, expected_role_jd)
+        db.commit()
+
+    document = Document()
+    document.add_paragraph(resume_text)
+    output = BytesIO()
+    document.save(output)
+    response = client.post(
+        f"/candidates/{candidate_id}/resume",
+        files={"resume": ("candidate.docx", output.getvalue(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+        headers=admin_headers(),
+    )
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["auto_assign_sub_event"] is True
+    assert result["sub_event_id"] == expected_role_id
+    assert result["resume_score"] == expected_score
+
+    detail = client.get(f"/candidates/{candidate_id}", headers=admin_headers())
+    assert detail.json()["sub_event_id"] == expected_role_id
+
+
+def test_auto_assignment_uses_full_resume_even_without_extracted_skills():
+    resume_text = "Quasar nebula starforge observability incident response."
+    with Session(engine) as db:
+        assignment = db.get(models.CandidateAssignment, candidate_id)
+        assignment.auto_assign_sub_event = True
+        roles = [
+            models.SubEvent(
+                event_id=assignment.event_id,
+                title="Site Reliability Engineer",
+                job_description="Quasar nebula starforge incident response",
+            ),
+            models.SubEvent(
+                event_id=assignment.event_id,
+                title="Frontend Engineer",
+                job_description="React JavaScript accessibility CSS",
+            ),
+        ]
+        db.add_all(roles)
+        db.flush()
+        expected_role = max(
+            roles,
+            key=lambda role: (
+                resume_score(resume_text, f"{role.title} {role.job_description}"),
+                -role.id,
+            ),
+        )
+        expected_role_id = expected_role.id
+        expected_score = resume_score(
+            resume_text,
+            f"{expected_role.title} {expected_role.job_description}",
+        )
+        db.commit()
+
+    document = Document()
+    document.add_paragraph(resume_text)
+    output = BytesIO()
+    document.save(output)
+    response = client.post(
+        f"/candidates/{candidate_id}/resume",
+        files={"resume": ("candidate.docx", output.getvalue(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+        headers=admin_headers(),
+    )
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["skills"] == []
+    assert result["sub_event_id"] == expected_role_id
+    assert result["resume_score"] == expected_score
+
+
+def test_manual_role_is_scored_without_auto_assignment():
+    resume_text = "Python, FastAPI, PostgreSQL and Docker experience."
+    with Session(engine) as db:
+        assignment = db.get(models.CandidateAssignment, candidate_id)
+        roles = [
+            models.SubEvent(
+                event_id=assignment.event_id,
+                title="Frontend Engineer",
+                job_description="React JavaScript TypeScript CSS",
+            ),
+            models.SubEvent(
+                event_id=assignment.event_id,
+                title="Backend Engineer",
+                job_description="Python FastAPI PostgreSQL Docker",
+            ),
+        ]
+        db.add_all(roles)
+        db.flush()
+        assignment.sub_event_id = roles[0].id
+        expected_score = resume_score(
+            resume_text,
+            f"{roles[0].title} {roles[0].job_description}",
+        )
+        manual_role_id = roles[0].id
+        db.commit()
+
+    document = Document()
+    document.add_paragraph(resume_text)
+    output = BytesIO()
+    document.save(output)
+    response = client.post(
+        f"/candidates/{candidate_id}/resume",
+        files={"resume": ("candidate.docx", output.getvalue(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+        headers=admin_headers(),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["sub_event_id"] == manual_role_id
+    assert response.json()["resume_score"] == expected_score
+
+
+def test_deleting_assignment_removes_resume_file_and_embedding():
+    document = Document()
+    document.add_paragraph("Python FastAPI backend development.")
+    output = BytesIO()
+    document.save(output)
+    upload = client.post(
+        f"/candidates/{candidate_id}/resume",
+        files={"resume": ("candidate.docx", output.getvalue(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+        headers=admin_headers(),
+    )
+    assert upload.status_code == 200
+    resume_path = Path(upload.json()["resume_path"])
+    assert resume_path.exists()
+
+    with Session(engine) as db:
+        assignment = db.get(models.CandidateAssignment, candidate_id)
+        profile_id = assignment.candidate_id
+        assert assignment.resume_embedding is not None
+
+    deleted = client.delete(
+        f"/candidates/{candidate_id}",
+        headers=admin_headers(),
+    )
+
+    assert deleted.status_code == 204
+    assert not resume_path.exists()
+    with Session(engine) as db:
+        assert db.get(models.CandidateAssignment, candidate_id) is None
+        assert db.get(models.Candidate, profile_id) is not None
 
 
 def test_resume_rejects_empty_and_unsupported_files():
@@ -188,7 +366,7 @@ def test_provider_error_is_returned_as_gateway_error(monkeypatch):
         )
         raise httpx.HTTPStatusError("Not Found", request=request, response=response)
 
-    monkeypatch.setattr("main.extract_skills", reject_extraction)
+    monkeypatch.setattr("agents.extract_skills", reject_extraction)
 
     document = Document()
     document.add_paragraph("Python developer")

@@ -107,7 +107,11 @@ class CandidateAssignment(Base):
     skills: Mapped[list[str]] = mapped_column(
         JSON, default=list, server_default=text("'[]'")
     )
+    resume_embedding: Mapped[list[float] | None] = mapped_column(Vector(384))
     resume_score: Mapped[float | None] = mapped_column(Float)
+    auto_assign_sub_event: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false")
+    )
     status: Mapped[str] = mapped_column(String(50), default="pending", server_default="pending")
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()

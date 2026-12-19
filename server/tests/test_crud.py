@@ -214,7 +214,10 @@ def test_existing_candidate_can_be_assigned_to_multiple_events():
     for event in (second_event, third_event):
         response = client.post(
             f"/events/{event['id']}/candidates",
-            json={"candidate_id": profile_id},
+            json={
+                "candidate_id": profile_id,
+                "auto_assign_sub_event": event == third_event,
+            },
             headers=headers,
         )
         assert response.status_code == 201
@@ -223,6 +226,7 @@ def test_existing_candidate_can_be_assigned_to_multiple_events():
     assert all(assignment["candidate_id"] == profile_id for assignment in assignments)
     assert len({assignment["id"] for assignment in assignments}) == 3
     assert len({assignment["interview_id"] for assignment in assignments}) == 3
+    assert assignments[-1]["auto_assign_sub_event"] is True
 
     duplicate_profile = client.post(
         f"/events/{third_event['id']}/candidates",

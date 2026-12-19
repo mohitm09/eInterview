@@ -40,6 +40,7 @@ function App() {
   })
   const [editing, setEditing] = useState(null)
   const [editDraft, setEditDraft] = useState({})
+  const [scoreDetails, setScoreDetails] = useState(null)
 
   useEffect(() => {
     if (!toast) return undefined
@@ -119,6 +120,7 @@ function App() {
     setSelectedEventId('')
     setKnownCandidates([])
     setCandidateDirectoryLoaded(false)
+    setScoreDetails(null)
   }, [])
 
   const loadEvents = useCallback(async () => {
@@ -216,7 +218,10 @@ function App() {
     setLoadingTarget('candidate:create')
     try {
       const payload = {
-        sub_event_id: candidate.sub_event_id ? Number(candidate.sub_event_id) : null,
+        sub_event_id: candidate.sub_event_id && candidate.sub_event_id !== 'auto'
+          ? Number(candidate.sub_event_id)
+          : null,
+        auto_assign_sub_event: candidate.sub_event_id === 'auto',
       }
       if (candidateMode === 'existing') {
         payload.candidate_id = Number(candidate.candidate_id)
@@ -261,7 +266,11 @@ function App() {
         name: item.name,
         email: item.email,
         phone: item.phone || '',
-        sub_event_id: item.sub_event_id ? String(item.sub_event_id) : '',
+        sub_event_id: item.auto_assign_sub_event
+          ? 'auto'
+          : item.sub_event_id
+            ? String(item.sub_event_id)
+            : '',
         password: '',
       })
     }
@@ -292,7 +301,10 @@ function App() {
         path = `/candidates/${editing.id}`
         payload = {
           ...editDraft,
-          sub_event_id: editDraft.sub_event_id ? Number(editDraft.sub_event_id) : null,
+          sub_event_id: editDraft.sub_event_id && editDraft.sub_event_id !== 'auto'
+            ? Number(editDraft.sub_event_id)
+            : null,
+          auto_assign_sub_event: editDraft.sub_event_id === 'auto',
         }
         if (!payload.password) delete payload.password
         message = 'Candidate updated.'
@@ -372,13 +384,49 @@ function App() {
     try {
       const form = new FormData()
       form.append('resume', file)
-      await api(`/candidates/${candidateId}/resume`, {
+      const result = await api(`/candidates/${candidateId}/resume`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
         body: form,
       })
-      showToast('success', 'Resume uploaded and processed successfully.')
+      const assignedSubEvent = subEvents.find(
+        (role) => role.id === result.sub_event_id,
+      )
+      if (
+        result.auto_assign_sub_event &&
+        assignedSubEvent &&
+        typeof result.resume_score === 'number'
+      ) {
+        showToast(
+          'success',
+          `Resume processed and assigned to ${assignedSubEvent.title} (${result.resume_score.toFixed(1)}%).`,
+        )
+      } else {
+        showToast('success', 'Resume uploaded and processed successfully.')
+      }
       await loadEventDetails(selectedEventId)
+    } catch (requestError) {
+      showToast('error', requestError.message)
+    } finally {
+      setLoadingTask('')
+      setLoadingTarget('')
+    }
+  }
+
+  async function viewRoleScores(person) {
+    setToast(null)
+    setLoadingTask('Comparing resume with JDs')
+    setLoadingTarget(`scores:${person.id}`)
+    try {
+      const scores = await api(
+        `/events/${selectedEventId}/candidates/${person.id}/role-scores`,
+        { headers },
+      )
+      setScoreDetails({
+        candidateName: person.name,
+        eventName: events.find((item) => String(item.id) === selectedEventId)?.name,
+        scores,
+      })
     } catch (requestError) {
       showToast('error', requestError.message)
     } finally {
@@ -646,6 +694,7 @@ function App() {
                   onChange={(event) => setCandidate({ ...candidate, sub_event_id: event.target.value })}
                 >
                   <option value="">Assign sub-event later</option>
+                  <option value="auto">Auto-assign best match from resume</option>
                   {subEvents.map((role) => (
                     <option key={role.id} value={role.id}>{role.title}</option>
                   ))}
@@ -661,6 +710,7 @@ function App() {
                   <thead>
                     <tr>
                       <th>Candidate</th>
+                      <th>Sub-event</th>
                       <th>Status</th>
                       <th>Resume score</th>
                       <th>Skills</th>
@@ -674,6 +724,15 @@ function App() {
                         <td>
                           <strong>{person.name}</strong>
                           <small>{person.email}</small>
+                        </td>
+                        <td>
+                          {person.sub_event_id
+                            ? subEvents.find((role) => role.id === person.sub_event_id)?.title || 'Assigned'
+                            : person.auto_assign_sub_event
+                              ? person.resume_path
+                                ? 'No matching role'
+                                : 'Auto-assign on resume'
+                              : 'Unassigned'}
                         </td>
                         <td><span className="status">{person.status}</span></td>
                         <td>{typeof person.resume_score === 'number' ? `${person.resume_score.toFixed(1)}%` : 'Not scored'}</td>
@@ -693,6 +752,16 @@ function App() {
                         </td>
                         <td>
                           <div className="item-actions">
+                            <button
+                              className="action-button"
+                              type="button"
+                              disabled={pendingRequests > 0}
+                              onClick={() => viewRoleScores(person)}
+                            >
+                              {loadingTarget === `scores:${person.id}` ? (
+                                <span className="button-loader"><span className="loading-spinner" />Scoring…</span>
+                              ) : 'View JD scores'}
+                            </button>
                             <button className="action-button" type="button" disabled={pendingRequests > 0} onClick={() => startEditing('candidate', person)}>
                               {loadingTarget === `candidate:${person.id}` && loadingTask === 'Updating candidate' ? (
                                 <span className="button-loader"><span className="loading-spinner" />Updating…</span>
@@ -716,6 +785,41 @@ function App() {
                     ) : 'No candidates yet.'}
                   </p>
                 )}
+              </div>
+            </section>
+          </div>
+        )}
+        {scoreDetails && (
+          <div className="modal-backdrop" onMouseDown={() => !pendingRequests && setScoreDetails(null)}>
+            <section
+              className="edit-modal score-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="score-title"
+              onMouseDown={(event) => event.stopPropagation()}
+            >
+              <h2 id="score-title">Resume match scores</h2>
+              <p className="score-subtitle">
+                {scoreDetails.candidateName}
+                {scoreDetails.eventName ? ` · ${scoreDetails.eventName}` : ''}
+              </p>
+              <div className="score-list">
+                {scoreDetails.scores.map((score) => (
+                  <article className="score-role" key={score.sub_event_id}>
+                    <div>
+                      <strong>{score.sub_event_title}</strong>
+                      {score.is_assigned && <span className="assigned-role">Assigned role</span>}
+                      <p>{score.job_description}</p>
+                    </div>
+                    <strong className="score-value">{score.resume_score.toFixed(1)}%</strong>
+                  </article>
+                ))}
+                {!scoreDetails.scores.length && (
+                  <p className="empty">There are no sub-events to score for this event.</p>
+                )}
+              </div>
+              <div className="modal-actions score-modal-actions">
+                <button className="action-button" type="button" onClick={() => setScoreDetails(null)}>Close</button>
               </div>
             </section>
           </div>
@@ -797,6 +901,7 @@ function App() {
                         onChange={(event) => setEditDraft({ ...editDraft, sub_event_id: event.target.value })}
                       >
                         <option value="">Unassigned</option>
+                        <option value="auto">Auto-assign best match from resume</option>
                         {subEvents.map((role) => (
                           <option key={role.id} value={role.id}>{role.title}</option>
                         ))}
