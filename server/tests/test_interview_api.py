@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta, timezone
+
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
@@ -105,6 +107,7 @@ def test_start_returns_intro_and_reuses_pending_question():
 
     assert started["question"]["skill"] == "Introduction"
     assert started["question"]["difficulty"] == 0
+    assert started["question"]["deadline_at"]
     assert started_again["question"]["id"] == started["question"]["id"]
     assert next_question.json()["id"] == started["question"]["id"]
     with Session(engine) as db:
@@ -118,6 +121,49 @@ def test_start_returns_intro_and_reuses_pending_question():
             )
             == 1
         )
+
+
+def test_next_question_expires_old_question_using_server_time():
+    intro = start_interview()["question"]
+    with Session(engine) as db:
+        question = db.get(models.Question, intro["id"])
+        question.asked_at = datetime.now(timezone.utc) - timedelta(seconds=61)
+        db.commit()
+
+    next_question = client.get(
+        f"/interviews/{interview_id}/next-question",
+        headers=candidate_headers,
+    )
+
+    assert next_question.status_code == 200
+    assert next_question.json()["skill"] == "Python"
+    with Session(engine) as db:
+        timed_out = db.scalar(
+            select(models.Answer).where(models.Answer.question_id == intro["id"])
+        )
+        assert timed_out.score == 0
+        assert timed_out.time_taken == 60
+
+
+def test_late_answer_is_rejected_and_saved_as_timeout():
+    question_data = start_interview()["question"]
+    with Session(engine) as db:
+        question = db.get(models.Question, question_data["id"])
+        question.asked_at = datetime.now(timezone.utc) - timedelta(seconds=61)
+        db.commit()
+
+    response = submit_answer(question_data["id"], text="I have an answer.")
+
+    assert response.status_code == 409
+    assert "time expired" in response.json()["detail"].lower()
+    with Session(engine) as db:
+        timed_out = db.scalar(
+            select(models.Answer).where(
+                models.Answer.question_id == question_data["id"]
+            )
+        )
+        assert timed_out.score == 0
+        assert timed_out.text == ""
 
 
 def test_low_score_skips_skill_levels_and_finishes_after_last_skill():

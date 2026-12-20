@@ -145,4 +145,4 @@ Resume files are stored in a private Supabase Storage bucket. Configure
 - GitHub Actions checks for linting, formatting, type checking, backend tests, coverage, and frontend build
 - Admin React shell for event setup, sub-events, candidate creation, and resume uploads
 
-Admin authentication, event and candidate management, resume processing, resume scoring, and the interview state machine with answer scoring are implemented. The candidate-facing interview UI and reports remain planned.
+Admin authentication, event and candidate management, resume processing and scoring, the interview state machine with answer scoring, and the candidate join/rules/timed interview UI are implemented. Reports remain planned.

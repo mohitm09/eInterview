@@ -52,6 +52,120 @@ button {
   gap: 16px;
   margin-top: 28px;
 }
+.portal-switch {
+  display: block;
+  margin: 20px auto 0;
+  border: 0;
+  background: transparent;
+  color: #1e40af;
+  font-size: 13px;
+  font-weight: 700;
+}
+.portal-switch:hover {
+  text-decoration: underline;
+}
+
+.candidate-shell {
+  display: flex;
+  min-height: 100vh;
+  flex-direction: column;
+  padding: 24px;
+  background: radial-gradient(circle at 15% 15%, #dbeafe 0, transparent 28rem), var(--canvas);
+}
+.candidate-header {
+  display: flex;
+  width: min(1100px, 100%);
+  align-items: center;
+  justify-content: space-between;
+  margin: 0 auto;
+}
+.candidate-header .logout {
+  font-weight: 700;
+}
+.candidate-card {
+  width: min(760px, 100%);
+  margin: auto;
+  padding: 36px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.1);
+}
+.candidate-card h1 {
+  margin: 8px 0 12px;
+  color: var(--ink);
+  font-size: clamp(26px, 5vw, 36px);
+}
+.candidate-card > .muted {
+  line-height: 1.6;
+}
+.interview-rules {
+  display: grid;
+  gap: 12px;
+  margin: 24px 0;
+  padding-left: 22px;
+  color: #374151;
+  line-height: 1.5;
+}
+.candidate-card > .primary {
+  min-width: 160px;
+}
+.interview-card {
+  width: min(900px, 100%);
+}
+.interview-topline,
+.interview-controls,
+.candidate-answer-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+.interview-topline .eyebrow {
+  margin: 0;
+}
+.interview-timer {
+  min-width: 84px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: #eff4ff;
+  color: #1e40af;
+  font-variant-numeric: tabular-nums;
+  font-size: 21px;
+  font-weight: 800;
+  text-align: center;
+}
+.interview-timer.urgent {
+  background: #fee2e2;
+  color: #991b1b;
+}
+.interview-question {
+  margin: 30px 0;
+  line-height: 1.45;
+  white-space: pre-wrap;
+}
+.candidate-answer-form {
+  display: grid;
+  gap: 10px;
+  margin-top: 16px;
+}
+.candidate-answer-form label {
+  font-size: 14px;
+}
+.candidate-answer-form textarea {
+  min-height: 170px;
+  resize: vertical;
+  line-height: 1.5;
+}
+.candidate-answer-actions {
+  margin-top: 6px;
+}
+.candidate-finished {
+  text-align: center;
+}
+.candidate-finished .secondary {
+  margin-top: 8px;
+}
 
 label {
   display: grid;
@@ -662,6 +776,23 @@ td small {
   }
   .login-card {
     padding: 28px 22px;
+  }
+  .candidate-shell {
+    padding: 16px;
+  }
+  .candidate-card {
+    padding: 24px 18px;
+  }
+  .interview-topline,
+  .interview-controls {
+    align-items: flex-start;
+  }
+  .candidate-answer-actions {
+    align-items: stretch;
+    flex-direction: column-reverse;
+  }
+  .candidate-answer-actions > button {
+    width: 100%;
   }
   .modal-backdrop {
     padding: 12px;

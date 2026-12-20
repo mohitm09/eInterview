@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from secrets import token_hex
 import mimetypes
@@ -45,6 +45,7 @@ from agents import (
 from storage import create_resume_signed_url, delete_resume, upload_resume
 
 app = FastAPI(title="AI Interview Portal", version="0.1.0")
+INTERVIEW_QUESTION_SECONDS = 60
 
 app.add_middleware(
     CORSMiddleware,
@@ -277,6 +278,7 @@ class InterviewQuestionResponse(BaseModel):
     skill: str
     difficulty: int
     text: str
+    deadline_at: datetime
 
 
 class InterviewStartResponse(BaseModel):
@@ -284,12 +286,12 @@ class InterviewStartResponse(BaseModel):
     started_at: datetime
     question_count: int
     question: InterviewQuestionResponse | None = None
+    final_status: str | None = None
 
 
 class InterviewAnswerRequest(BaseModel):
     question_id: int
     text: str = Field(min_length=1)
-    time_taken: int | None = Field(default=None, ge=0)
 
 
 class InterviewAnswerResponse(BaseModel):
@@ -1125,6 +1127,80 @@ def current_unanswered_question(
     return None
 
 
+def as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def activate_question_timer(db: Session, question: Question) -> datetime:
+    asked_at = question.asked_at
+    if asked_at is None:
+        question.asked_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(question)
+        asked_at = question.asked_at
+    if asked_at is None:
+        raise RuntimeError("Question timer could not be initialized")
+    return as_utc(asked_at) + timedelta(seconds=INTERVIEW_QUESTION_SECONDS)
+
+
+def interview_question_response(
+    db: Session,
+    question: Question,
+) -> InterviewQuestionResponse:
+    return InterviewQuestionResponse(
+        id=question.id,
+        skill=question.skill,
+        difficulty=question.difficulty,
+        text=question.text,
+        deadline_at=activate_question_timer(db, question),
+    )
+
+
+def update_interview_total_score(db: Session, interview: Interview) -> None:
+    scores = db.scalars(
+        select(Answer.score)
+        .join(Question, Question.id == Answer.question_id)
+        .where(
+            Question.interview_id == interview.id,
+            Answer.score.is_not(None),
+        )
+    ).all()
+    valid_scores = [score for score in scores if score is not None]
+    if valid_scores:
+        interview.total_score = round(sum(valid_scores) / len(valid_scores), 2)
+
+
+def record_timed_out_answer(
+    db: Session,
+    interview: Interview,
+    assignment: CandidateAssignment,
+    question: Question,
+) -> None:
+    if (
+        db.scalar(select(Answer.id).where(Answer.question_id == question.id))
+        is not None
+    ):
+        return
+    db.add(
+        Answer(
+            question_id=question.id,
+            text="",
+            score=0.0,
+            justification="Time expired before an answer was submitted.",
+            time_taken=INTERVIEW_QUESTION_SECONDS,
+        )
+    )
+    db.flush()
+    update_interview_total_score(db, interview)
+    engine = InterviewEngine(interview_skills(assignment))
+    if engine.next_slot(completed_interview_questions(db, interview)) is None:
+        interview.ended_at = datetime.now(timezone.utc)
+        interview.final_status = "completed"
+    db.commit()
+
+
 def create_next_interview_question(
     db: Session,
     interview: Interview,
@@ -1174,6 +1250,30 @@ def create_next_interview_question(
     return question
 
 
+def get_active_interview_question(
+    db: Session,
+    interview: Interview,
+    assignment: CandidateAssignment,
+) -> Question | None:
+    if interview.ended_at is not None:
+        return None
+
+    question = create_next_interview_question(db, interview, assignment)
+    if question is None:
+        return None
+    deadline = activate_question_timer(db, question)
+    if datetime.now(timezone.utc) < deadline:
+        return question
+
+    record_timed_out_answer(db, interview, assignment, question)
+    if interview.ended_at is not None:
+        return None
+    question = create_next_interview_question(db, interview, assignment)
+    if question is not None:
+        activate_question_timer(db, question)
+    return question
+
+
 @app.post(
     "/interviews/{interview_identifier}/start",
     response_model=InterviewStartResponse,
@@ -1206,7 +1306,7 @@ def start_interview(
 
     question = None
     if interview.ended_at is None:
-        question = create_next_interview_question(db, interview, assignment)
+        question = get_active_interview_question(db, interview, assignment)
     question_count = len(
         db.scalars(select(Question).where(Question.interview_id == interview.id)).all()
     )
@@ -1215,15 +1315,9 @@ def start_interview(
         interview_id=interview.id,
         started_at=interview.started_at or datetime.now(),
         question_count=question_count,
+        final_status=interview.final_status,
         question=(
-            InterviewQuestionResponse(
-                id=question.id,
-                skill=question.skill,
-                difficulty=question.difficulty,
-                text=question.text,
-            )
-            if question is not None
-            else None
+            interview_question_response(db, question) if question is not None else None
         ),
     )
 
@@ -1253,15 +1347,10 @@ def next_interview_question(
     if interview.ended_at is not None:
         return None
 
-    question = create_next_interview_question(db, interview, assignment)
+    question = get_active_interview_question(db, interview, assignment)
     if question is None:
         return None
-    return InterviewQuestionResponse(
-        id=question.id,
-        skill=question.skill,
-        difficulty=question.difficulty,
-        text=question.text,
-    )
+    return interview_question_response(db, question)
 
 
 @app.post(
@@ -1316,6 +1405,27 @@ def submit_interview_answer(
             detail="Answer the current question before submitting another",
         )
 
+    deadline = activate_question_timer(db, question)
+    received_at = datetime.now(timezone.utc)
+    if received_at >= deadline:
+        record_timed_out_answer(db, interview, assignment, question)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Question time expired; request the next question",
+        )
+    time_taken = min(
+        INTERVIEW_QUESTION_SECONDS,
+        max(
+            0,
+            int(
+                (
+                    received_at
+                    - (deadline - timedelta(seconds=INTERVIEW_QUESTION_SECONDS))
+                ).total_seconds()
+            ),
+        ),
+    )
+
     try:
         result = AnswerScoringAgent().run(
             question.text,
@@ -1343,16 +1453,8 @@ def submit_interview_answer(
         text=payload.text.strip(),
         score=result.score.score,
         justification=result.score.justification,
-        time_taken=payload.time_taken,
+        time_taken=time_taken,
     )
-    existing_answers = db.scalars(
-        select(Answer)
-        .join(Question, Question.id == Answer.question_id)
-        .where(Question.interview_id == interview.id)
-    ).all()
-    existing_scores = [
-        existing.score for existing in existing_answers if existing.score is not None
-    ]
     db.add(answer)
     db.add(
         LLMUsage(
@@ -1365,10 +1467,7 @@ def submit_interview_answer(
         )
     )
     db.flush()
-    interview.total_score = round(
-        sum(existing_scores + [result.score.score]) / (len(existing_scores) + 1),
-        2,
-    )
+    update_interview_total_score(db, interview)
     engine = InterviewEngine(interview_skills(assignment))
     if engine.next_slot(completed_interview_questions(db, interview)) is None:
         interview.ended_at = datetime.now()

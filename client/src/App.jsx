@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
 
 const API_URL = import.meta.env.VITE_API_URL || '/api'
@@ -33,9 +33,297 @@ function Toast({ toast, onDismiss }) {
   )
 }
 
+function CandidateInterview({ token, interviewId, onSignOut }) {
+  const [phase, setPhase] = useState('rules')
+  const [question, setQuestion] = useState(null)
+  const [answer, setAnswer] = useState('')
+  const [remainingSeconds, setRemainingSeconds] = useState(60)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [finalStatus, setFinalStatus] = useState('')
+  const expiredQuestionId = useRef(null)
+  const speechSupported = typeof window !== 'undefined' && 'speechSynthesis' in window
+
+  const request = useCallback(
+    async (path, options = {}) => {
+      const response = await fetch(`${API_URL}${path}`, {
+        ...options,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          ...options.headers,
+        },
+      })
+      if (!response.ok) {
+        let message = `Request failed (${response.status})`
+        try {
+          const body = await response.json()
+          if (typeof body.detail === 'string') message = body.detail
+        } catch {
+          message = 'Please try again.'
+        }
+        throw new Error(message)
+      }
+      if (response.status === 204) return null
+      return response.json()
+    },
+    [token],
+  )
+
+  const showQuestion = useCallback((nextQuestion, completedStatus = 'completed') => {
+    setAnswer('')
+    setError('')
+    if (!nextQuestion) {
+      setQuestion(null)
+      setFinalStatus(completedStatus || 'completed')
+      setPhase('finished')
+      return
+    }
+    setQuestion(nextQuestion)
+    setRemainingSeconds(
+      Math.max(0, Math.ceil((Date.parse(nextQuestion.deadline_at) - Date.now()) / 1000)),
+    )
+    setPhase('interview')
+  }, [])
+
+  const fetchNextQuestion = useCallback(async () => {
+    const nextQuestion = await request(
+      `/interviews/${encodeURIComponent(interviewId)}/next-question`,
+    )
+    showQuestion(nextQuestion)
+  }, [interviewId, request, showQuestion])
+
+  useEffect(() => {
+    if (phase !== 'interview' || !question) return undefined
+
+    const updateTimer = () => {
+      const seconds = Math.max(0, Math.ceil((Date.parse(question.deadline_at) - Date.now()) / 1000))
+      setRemainingSeconds(seconds)
+      if (seconds === 0 && expiredQuestionId.current !== question.id) {
+        expiredQuestionId.current = question.id
+        setBusy(true)
+        setError('Time expired. Moving to the next question.')
+        void fetchNextQuestion()
+          .catch((requestError) => setError(requestError.message))
+          .finally(() => setBusy(false))
+      }
+    }
+
+    const intervalId = window.setInterval(updateTimer, 250)
+    return () => window.clearInterval(intervalId)
+  }, [fetchNextQuestion, phase, question])
+
+  async function startInterview() {
+    setBusy(true)
+    setError('')
+    try {
+      const result = await request(`/interviews/${encodeURIComponent(interviewId)}/start`, {
+        method: 'POST',
+      })
+      showQuestion(result.question, result.final_status)
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function submitAnswer(event) {
+    event.preventDefault()
+    if (!question || !answer.trim() || busy) return
+
+    setBusy(true)
+    setError('')
+    try {
+      await request(`/interviews/${encodeURIComponent(interviewId)}/answer`, {
+        method: 'POST',
+        body: JSON.stringify({
+          question_id: question.id,
+          text: answer.trim(),
+        }),
+      })
+      await fetchNextQuestion()
+    } catch (requestError) {
+      if (requestError.message.toLowerCase().includes('time expired')) {
+        setError('Time expired. Moving to the next question.')
+        try {
+          await fetchNextQuestion()
+        } catch (nextError) {
+          setError(nextError.message)
+        }
+      } else {
+        setError(requestError.message)
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function finishInterview() {
+    if (busy) return
+    setBusy(true)
+    setError('')
+    try {
+      const result = await request(`/interviews/${encodeURIComponent(interviewId)}/finish`, {
+        method: 'POST',
+      })
+      setFinalStatus(result.final_status)
+      setQuestion(null)
+      setPhase('finished')
+      if (speechSupported) window.speechSynthesis.cancel()
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  function readQuestionAloud() {
+    if (!speechSupported || !question) return
+    window.speechSynthesis.cancel()
+    window.speechSynthesis.speak(new SpeechSynthesisUtterance(question.text))
+  }
+
+  useEffect(
+    () => () => {
+      if (speechSupported) window.speechSynthesis.cancel()
+    },
+    [speechSupported],
+  )
+
+  const timeLabel = `${String(Math.floor(remainingSeconds / 60)).padStart(2, '0')}:${String(
+    remainingSeconds % 60,
+  ).padStart(2, '0')}`
+
+  return (
+    <main className="candidate-shell">
+      <header className="candidate-header">
+        <div className="brand">
+          <span className="brand-mark">AI</span> Interview
+        </div>
+        <button className="logout" type="button" onClick={onSignOut}>
+          Sign out
+        </button>
+      </header>
+      <Toast
+        toast={error ? { type: 'error', message: error } : null}
+        onDismiss={() => setError('')}
+      />
+
+      {phase === 'rules' && (
+        <section className="candidate-card">
+          <p className="eyebrow">Interview {interviewId}</p>
+          <h1>Before you begin</h1>
+          <p className="muted">
+            Your interview starts with a brief introduction, followed by questions about
+            role-related skills.
+          </p>
+          <ul className="interview-rules">
+            <li>You have 60 seconds to answer each question.</li>
+            <li>
+              When time expires, your answer is recorded as unanswered and the interview advances.
+            </li>
+            <li>Write a clear, specific answer, then choose Submit answer.</li>
+            <li>You can listen to each question using text-to-speech.</li>
+            <li>Choosing Finish interview ends the interview early.</li>
+          </ul>
+          <button className="primary" type="button" disabled={busy} onClick={startInterview}>
+            {busy ? 'Starting…' : 'Start interview'}
+          </button>
+        </section>
+      )}
+
+      {phase === 'interview' && question && (
+        <section className="candidate-card interview-card" aria-busy={busy}>
+          <div className="interview-topline">
+            <p className="eyebrow">
+              {question.skill === 'Introduction'
+                ? 'Introduction'
+                : `${question.skill} · Level ${question.difficulty} of 4`}
+            </p>
+            <div
+              className={`interview-timer${remainingSeconds <= 10 ? ' urgent' : ''}`}
+              role="timer"
+              aria-live="off"
+            >
+              {timeLabel}
+            </div>
+          </div>
+          <h1 className="interview-question">{question.text}</h1>
+          <div className="interview-controls">
+            <span className="muted">Time remaining</span>
+            {speechSupported && (
+              <button
+                className="action-button"
+                type="button"
+                disabled={busy}
+                onClick={readQuestionAloud}
+              >
+                Read question aloud
+              </button>
+            )}
+          </div>
+          <form className="candidate-answer-form" onSubmit={submitAnswer}>
+            <label htmlFor="candidate-answer">Your answer</label>
+            <textarea
+              id="candidate-answer"
+              rows={7}
+              value={answer}
+              onChange={(event) => setAnswer(event.target.value)}
+              placeholder="Type your answer here…"
+              disabled={busy || remainingSeconds === 0}
+              required
+            />
+            <div className="candidate-answer-actions">
+              <button
+                className="action-button danger"
+                type="button"
+                disabled={busy}
+                onClick={finishInterview}
+              >
+                Finish interview
+              </button>
+              <button
+                className="primary"
+                type="submit"
+                disabled={busy || remainingSeconds === 0 || !answer.trim()}
+              >
+                {busy ? 'Submitting…' : 'Submit answer'}
+              </button>
+            </div>
+          </form>
+        </section>
+      )}
+
+      {phase === 'finished' && (
+        <section className="candidate-card candidate-finished">
+          <p className="eyebrow">Interview finished</p>
+          <h1>{finalStatus === 'completed' ? 'Thank you' : 'Interview ended'}</h1>
+          <p className="muted">
+            {finalStatus === 'completed'
+              ? 'Your interview is complete. You may now sign out.'
+              : 'Your interview ended before all questions were completed.'}
+          </p>
+          <button className="secondary" type="button" onClick={onSignOut}>
+            Sign out
+          </button>
+        </section>
+      )}
+    </main>
+  )
+}
+
 function App() {
   const [token, setToken] = useState(() => localStorage.getItem('admin_token') || '')
+  const [candidateToken, setCandidateToken] = useState(
+    () => localStorage.getItem('candidate_token') || '',
+  )
+  const [candidateInterviewId, setCandidateInterviewId] = useState(
+    () => localStorage.getItem('candidate_interview_id') || '',
+  )
+  const [authMode, setAuthMode] = useState('admin')
   const [login, setLogin] = useState({ email: '', password: '' })
+  const [candidateJoin, setCandidateJoin] = useState({ interview_id: '', password: '' })
   const [events, setEvents] = useState([])
   const [selectedEventId, setSelectedEventId] = useState('')
   const [subEvents, setSubEvents] = useState([])
@@ -132,6 +420,39 @@ function App() {
     }
   }
 
+  async function joinCandidate(event) {
+    event.preventDefault()
+    setToast(null)
+    setLoadingTask('Joining interview')
+    setLoadingTarget('candidate-join')
+    try {
+      const interviewId = candidateJoin.interview_id.trim()
+      const body = await api('/auth/candidate/join', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...candidateJoin, interview_id: interviewId }),
+      })
+      localStorage.setItem('candidate_token', body.access_token)
+      localStorage.setItem('candidate_interview_id', interviewId)
+      setCandidateInterviewId(interviewId)
+      setCandidateToken(body.access_token)
+    } catch (requestError) {
+      showToast('error', requestError.message)
+    } finally {
+      setLoadingTask('')
+      setLoadingTarget('')
+    }
+  }
+
+  function logoutCandidate() {
+    localStorage.removeItem('candidate_token')
+    localStorage.removeItem('candidate_interview_id')
+    setCandidateToken('')
+    setCandidateInterviewId('')
+    setCandidateJoin({ interview_id: '', password: '' })
+    setAuthMode('admin')
+  }
+
   const logout = useCallback(() => {
     localStorage.removeItem('admin_token')
     setToken('')
@@ -182,12 +503,12 @@ function App() {
   }, [api, headers])
 
   useEffect(() => {
-    if (token) void loadEvents()
-  }, [loadEvents, token])
+    if (token && !candidateToken) void loadEvents()
+  }, [candidateToken, loadEvents, token])
 
   useEffect(() => {
-    if (token && selectedEventId) void loadEventDetails(selectedEventId)
-  }, [loadEventDetails, selectedEventId, token])
+    if (token && !candidateToken && selectedEventId) void loadEventDetails(selectedEventId)
+  }, [candidateToken, loadEventDetails, selectedEventId, token])
 
   async function createEvent(event) {
     event.preventDefault()
@@ -482,45 +803,101 @@ function App() {
     }
   }
 
+  if (candidateToken && candidateInterviewId) {
+    return (
+      <CandidateInterview
+        token={candidateToken}
+        interviewId={candidateInterviewId}
+        onSignOut={logoutCandidate}
+      />
+    )
+  }
+
   if (!token) {
     return (
       <main className="login-page">
         <section className="login-card">
           <div className="brand-mark">AI</div>
-          <p className="eyebrow">Admin portal</p>
+          <p className="eyebrow">{authMode === 'admin' ? 'Admin portal' : 'Candidate portal'}</p>
           <h1>AI Interview Portal</h1>
-          <p className="muted">Sign in to manage events and candidates.</p>
+          <p className="muted">
+            {authMode === 'admin'
+              ? 'Sign in to manage events and candidates.'
+              : 'Join your interview using the interview ID and password provided to you.'}
+          </p>
           <Toast toast={toast} onDismiss={() => setToast(null)} />
-          <form onSubmit={loginAdmin}>
-            <label>
-              Email
-              <input
-                type="email"
-                value={login.email}
-                onChange={(event) => setLogin({ ...login, email: event.target.value })}
-                required
-              />
-            </label>
-            <label>
-              Password
-              <input
-                type="password"
-                value={login.password}
-                onChange={(event) => setLogin({ ...login, password: event.target.value })}
-                required
-              />
-            </label>
+          <form onSubmit={authMode === 'admin' ? loginAdmin : joinCandidate}>
+            {authMode === 'admin' ? (
+              <>
+                <label>
+                  Email
+                  <input
+                    type="email"
+                    value={login.email}
+                    onChange={(event) => setLogin({ ...login, email: event.target.value })}
+                    required
+                  />
+                </label>
+                <label>
+                  Password
+                  <input
+                    type="password"
+                    value={login.password}
+                    onChange={(event) => setLogin({ ...login, password: event.target.value })}
+                    required
+                  />
+                </label>
+              </>
+            ) : (
+              <>
+                <label>
+                  Interview ID
+                  <input
+                    value={candidateJoin.interview_id}
+                    onChange={(event) =>
+                      setCandidateJoin({ ...candidateJoin, interview_id: event.target.value })
+                    }
+                    autoComplete="username"
+                    required
+                  />
+                </label>
+                <label>
+                  Interview password
+                  <input
+                    type="password"
+                    value={candidateJoin.password}
+                    onChange={(event) =>
+                      setCandidateJoin({ ...candidateJoin, password: event.target.value })
+                    }
+                    autoComplete="current-password"
+                    required
+                  />
+                </label>
+              </>
+            )}
             <button className="primary" type="submit" disabled={pendingRequests > 0}>
-              {loadingTarget === 'login' ? (
+              {loadingTarget === 'login' || loadingTarget === 'candidate-join' ? (
                 <span className="button-loader">
                   <span className="loading-spinner" />
-                  Signing in…
+                  {authMode === 'admin' ? 'Signing in…' : 'Joining…'}
                 </span>
-              ) : (
+              ) : authMode === 'admin' ? (
                 'Sign in'
+              ) : (
+                'Join interview'
               )}
             </button>
           </form>
+          <button
+            className="portal-switch"
+            type="button"
+            onClick={() => {
+              setAuthMode(authMode === 'admin' ? 'candidate' : 'admin')
+              setToast(null)
+            }}
+          >
+            {authMode === 'admin' ? 'Candidate? Join an interview' : 'Admin? Sign in here'}
+          </button>
         </section>
       </main>
     )
