@@ -22,7 +22,7 @@ from auth import (
 )
 from models import Admin, Candidate, CandidateAssignment, Event, SubEvent
 from resume import extract_resume_text
-from scoring import embed_text
+from scoring import embed_text, shortlist_status_for_score
 from sqlalchemy.orm import Session
 
 from agents import ResumeProcessingWorkflow, RoleAssigningAgent
@@ -51,9 +51,7 @@ def admin_login(payload: AdminLoginRequest, db: Session = Depends(get_db)):
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password",
         )
-    return TokenResponse(
-        access_token=create_access_token(str(admin.id), "admin")
-    )
+    return TokenResponse(access_token=create_access_token(str(admin.id), "admin"))
 
 
 @app.post("/auth/candidate/join", response_model=TokenResponse)
@@ -63,12 +61,30 @@ def candidate_join(payload: CandidateJoinRequest, db: Session = Depends(get_db))
             CandidateAssignment.interview_id == payload.interview_id
         )
     )
-    candidate = db.get(Candidate, assignment.candidate_id) if assignment else None
-    if candidate is None or not verify_password(payload.password, candidate.password_hash):
+    if assignment is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid interview ID or password",
         )
+    candidate = db.get(Candidate, assignment.candidate_id)
+    if candidate is None or not verify_password(
+        payload.password, candidate.password_hash
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid interview ID or password",
+        )
+    if (
+        assignment.status != "shortlisted"
+        or assignment.sub_event_id is None
+        or shortlist_status_for_score(assignment.resume_score) != "shortlisted"
+    ):
+        detail = (
+            "Resume must be scored before interview access is allowed"
+            if assignment.resume_score is None
+            else "Candidate is not shortlisted for an interview"
+        )
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
     return TokenResponse(
         access_token=create_access_token(str(assignment.id), "candidate")
     )
@@ -83,11 +99,29 @@ def require_admin(principal: Principal = Depends(require_principal)) -> Principa
     return principal
 
 
-def require_candidate(principal: Principal = Depends(require_principal)) -> Principal:
+def require_candidate(
+    principal: Principal = Depends(require_principal),
+    db: Session = Depends(get_db),
+) -> Principal:
     if principal.role != "candidate":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Candidate access required",
+        )
+    assignment = db.get(CandidateAssignment, int(principal.subject))
+    if assignment is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Candidate assignment not found",
+        )
+    if (
+        assignment.status != "shortlisted"
+        or assignment.sub_event_id is None
+        or shortlist_status_for_score(assignment.resume_score) != "shortlisted"
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Candidate is not shortlisted for an interview",
         )
     return principal
 
@@ -224,7 +258,9 @@ class RankedCandidateResponse(CandidateResponse):
 def get_admin(db: Session, principal: Principal) -> Admin:
     admin = db.scalar(select(Admin).where(Admin.id == int(principal.subject)))
     if admin is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Admin not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Admin not found"
+        )
     return admin
 
 
@@ -233,7 +269,9 @@ def get_org_event(db: Session, event_id: int, admin: Admin) -> Event:
         select(Event).where(Event.id == event_id, Event.org_id == admin.org_id)
     )
     if event is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Event not found"
+        )
     return event
 
 
@@ -245,7 +283,9 @@ def get_org_candidate(db: Session, candidate_id: int, admin: Admin) -> Candidate
         )
     )
     if candidate is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Candidate not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Candidate not found"
+        )
     return candidate
 
 
@@ -304,6 +344,20 @@ def candidate_assignment_response(
         resume_score=assignment.resume_score,
         status=assignment.status,
     )
+
+
+def set_assignment_resume_score(
+    assignment: CandidateAssignment,
+    score: float | None,
+) -> None:
+    assignment.resume_score = score
+    status_from_score = shortlist_status_for_score(score)
+    if status_from_score is not None:
+        assignment.status = status_from_score
+    elif assignment.resume_path:
+        assignment.status = "resume_processed"
+    else:
+        assignment.status = "pending"
 
 
 @app.get("/events", response_model=list[EventResponse])
@@ -376,9 +430,7 @@ def list_sub_events(
 ):
     admin = get_admin(db, principal)
     get_org_event(db, event_id, admin)
-    sub_events = db.scalars(
-        select(SubEvent).where(SubEvent.event_id == event_id)
-    ).all()
+    sub_events = db.scalars(select(SubEvent).where(SubEvent.event_id == event_id)).all()
     return sub_events
 
 
@@ -397,9 +449,7 @@ def create_sub_event(
     get_org_event(db, event_id, admin)
     sub_event = SubEvent(
         event_id=event_id,
-        jd_embedding=embed_text(
-            f"{payload.title} {payload.job_description}"
-        ),
+        jd_embedding=embed_text(f"{payload.title} {payload.job_description}"),
         **payload.model_dump(),
     )
     db.add(sub_event)
@@ -411,7 +461,9 @@ def create_sub_event(
 def get_org_sub_event(db: Session, sub_event_id: int, admin: Admin) -> SubEvent:
     sub_event = db.get(SubEvent, sub_event_id)
     if sub_event is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Sub-event not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Sub-event not found"
+        )
     get_org_event(db, sub_event.event_id, admin)
     return sub_event
 
@@ -443,6 +495,14 @@ def delete_sub_event(
 ):
     admin = get_admin(db, principal)
     sub_event = get_org_sub_event(db, sub_event_id, admin)
+    assignments = db.scalars(
+        select(CandidateAssignment).where(
+            CandidateAssignment.sub_event_id == sub_event_id
+        )
+    ).all()
+    for assignment in assignments:
+        assignment.sub_event_id = None
+        set_assignment_resume_score(assignment, None)
     db.delete(sub_event)
     db.commit()
 
@@ -593,9 +653,7 @@ def list_candidate_role_scores(
         )
 
     sub_events = db.scalars(
-        select(SubEvent)
-        .where(SubEvent.event_id == event_id)
-        .order_by(SubEvent.id)
+        select(SubEvent).where(SubEvent.event_id == event_id).order_by(SubEvent.id)
     ).all()
     scored_roles = RoleAssigningAgent().score_roles(
         assignment.resume_embedding,
@@ -620,7 +678,10 @@ def list_candidate_role_scores(
     ]
 
 
-@app.get("/events/{event_id}/candidates/ranking", response_model=list[RankedCandidateResponse])
+@app.get(
+    "/events/{event_id}/candidates/ranking",
+    response_model=list[RankedCandidateResponse],
+)
 def rank_candidates(
     event_id: int,
     sub_event_id: int | None = None,
@@ -642,9 +703,7 @@ def rank_candidates(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Sub-event does not belong to this event",
             )
-        statement = statement.where(
-            CandidateAssignment.sub_event_id == sub_event_id
-        )
+        statement = statement.where(CandidateAssignment.sub_event_id == sub_event_id)
 
     candidates = db.execute(statement).all()
     ranked = []
@@ -718,9 +777,7 @@ def update_candidate(
                 detail="Choose either automatic assignment or a specific sub-event",
             )
         sub_event_id = (
-            assignment.sub_event_id
-            if assignment.auto_assign_sub_event
-            else None
+            assignment.sub_event_id if assignment.auto_assign_sub_event else None
         )
     else:
         sub_event_id = changes.pop("sub_event_id", assignment.sub_event_id)
@@ -755,7 +812,7 @@ def update_candidate(
     assignment.auto_assign_sub_event = auto_assign_sub_event
     if assignment_settings_changed and assignment.resume_path:
         if assignment.resume_embedding is None:
-            assignment.resume_score = None
+            set_assignment_resume_score(assignment, None)
         else:
             sub_events = db.scalars(
                 select(SubEvent)
@@ -765,17 +822,13 @@ def update_candidate(
             roles_to_score = (
                 sub_events
                 if assignment.auto_assign_sub_event
-                else [
-                    role
-                    for role in sub_events
-                    if role.id == assignment.sub_event_id
-                ]
+                else [role for role in sub_events if role.id == assignment.sub_event_id]
             )
             role_assignment = RoleAssigningAgent().run(
                 assignment.resume_embedding,
                 roles_to_score,
             )
-            assignment.resume_score = role_assignment.score
+            set_assignment_resume_score(assignment, role_assignment.score)
             if assignment.auto_assign_sub_event:
                 assignment.sub_event_id = (
                     role_assignment.sub_event.id
@@ -829,18 +882,27 @@ async def upload_candidate_resume(
     candidate = get_org_candidate(db, assignment.candidate_id, admin)
 
     if resume.filename is None:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Resume filename is required")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Resume filename is required",
+        )
 
     content = await resume.read()
     if len(content) == 0:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Resume file is empty")
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Resume file is empty"
+        )
     if len(content) > 10 * 1024 * 1024:
-        raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail="Resume exceeds 10 MB")
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail="Resume exceeds 10 MB"
+        )
 
     try:
         text = extract_resume_text(resume.filename, content)
     except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
 
     sub_events = db.scalars(
         select(SubEvent)
@@ -874,9 +936,8 @@ async def upload_candidate_resume(
     assignment.resume_path = str(stored_path).replace("\\", "/")
     assignment.skills = sorted(set(result.skills), key=str.casefold)
     assignment.resume_embedding = result.resume_embedding
-    assignment.status = "resume_processed"
     role_assignment = result.role_assignment
-    assignment.resume_score = role_assignment.score
+    set_assignment_resume_score(assignment, role_assignment.score)
     if assignment.auto_assign_sub_event:
         assignment.sub_event_id = (
             role_assignment.sub_event.id

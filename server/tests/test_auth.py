@@ -1,4 +1,4 @@
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
@@ -100,6 +100,16 @@ def test_bad_admin_password_is_rejected():
 
 
 def test_candidate_join_and_role_protection():
+    with Session(engine) as db:
+        assignment = db.scalar(
+            select(models.CandidateAssignment).where(
+                models.CandidateAssignment.interview_id == "INT-100"
+            )
+        )
+        assignment.resume_score = 60.0
+        assignment.status = "shortlisted"
+        db.commit()
+
     response = client.post(
         "/auth/candidate/join",
         json={"interview_id": "INT-100", "password": "candidate-password"},
@@ -119,6 +129,52 @@ def test_candidate_join_and_role_protection():
         headers={"Authorization": f"Bearer {token}"},
     )
     assert denied.status_code == 403
+
+    with Session(engine) as db:
+        assignment = db.scalar(
+            select(models.CandidateAssignment).where(
+                models.CandidateAssignment.interview_id == "INT-100"
+            )
+        )
+        assignment.resume_score = 59.99
+        assignment.status = "not_shortlisted"
+        db.commit()
+
+    revoked = client.get(
+        "/auth/candidate/me",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert revoked.status_code == 403
+
+
+def test_candidate_below_shortlist_threshold_cannot_join():
+    with Session(engine) as db:
+        assignment = db.scalar(
+            select(models.CandidateAssignment).where(
+                models.CandidateAssignment.interview_id == "INT-100"
+            )
+        )
+        assignment.resume_score = 59.99
+        assignment.status = "not_shortlisted"
+        db.commit()
+
+    response = client.post(
+        "/auth/candidate/join",
+        json={"interview_id": "INT-100", "password": "candidate-password"},
+    )
+    assert response.status_code == 403
+    assert response.json()["detail"] == "Candidate is not shortlisted for an interview"
+
+
+def test_candidate_without_resume_score_cannot_join():
+    response = client.post(
+        "/auth/candidate/join",
+        json={"interview_id": "INT-100", "password": "candidate-password"},
+    )
+    assert response.status_code == 403
+    assert response.json()["detail"] == (
+        "Resume must be scored before interview access is allowed"
+    )
 
 
 def test_bad_candidate_join_is_rejected():

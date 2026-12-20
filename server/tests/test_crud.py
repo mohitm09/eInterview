@@ -184,23 +184,45 @@ def test_candidate_create_list_and_get():
             "password": "new-candidate-password",
         },
     )
-    assert joined.status_code == 200
+    assert joined.status_code == 403
+    assert joined.json()["detail"] == (
+        "Resume must be scored before interview access is allowed"
+    )
 
     deleted = client.delete(f"/candidates/{candidate['id']}", headers=headers)
     assert deleted.status_code == 204
-    assert client.get(f"/candidates/{candidate['id']}", headers=headers).status_code == 404
-    assert client.get("/candidates", headers=headers).json()[0]["email"] == "ada@example.com"
+    assert (
+        client.get(f"/candidates/{candidate['id']}", headers=headers).status_code == 404
+    )
+    assert (
+        client.get("/candidates", headers=headers).json()[0]["email"]
+        == "ada@example.com"
+    )
 
 
 def test_existing_candidate_can_be_assigned_to_multiple_events():
     headers = admin_headers()
     first_event = client.post("/events", json={"name": "First"}, headers=headers).json()
-    second_event = client.post("/events", json={"name": "Second"}, headers=headers).json()
+    second_event = client.post(
+        "/events", json={"name": "Second"}, headers=headers
+    ).json()
     third_event = client.post("/events", json={"name": "Third"}, headers=headers).json()
+    sub_events = {}
+    for event in (first_event, second_event, third_event):
+        response = client.post(
+            f"/events/{event['id']}/sub-events",
+            json={
+                "title": f"Role for {event['name']}",
+                "job_description": "Build software",
+            },
+            headers=headers,
+        )
+        sub_events[event["id"]] = response.json()
 
     first_assignment = client.post(
         f"/events/{first_event['id']}/candidates",
         json={
+            "sub_event_id": sub_events[first_event["id"]]["id"],
             "name": "Shared Candidate",
             "email": "shared@example.com",
             "password": "shared-candidate-password",
@@ -214,10 +236,17 @@ def test_existing_candidate_can_be_assigned_to_multiple_events():
     for event in (second_event, third_event):
         response = client.post(
             f"/events/{event['id']}/candidates",
-            json={
-                "candidate_id": profile_id,
-                "auto_assign_sub_event": event == third_event,
-            },
+            json=(
+                {
+                    "candidate_id": profile_id,
+                    "auto_assign_sub_event": True,
+                }
+                if event == third_event
+                else {
+                    "candidate_id": profile_id,
+                    "sub_event_id": sub_events[event["id"]]["id"],
+                }
+            ),
             headers=headers,
         )
         assert response.status_code == 201
@@ -227,6 +256,18 @@ def test_existing_candidate_can_be_assigned_to_multiple_events():
     assert len({assignment["id"] for assignment in assignments}) == 3
     assert len({assignment["interview_id"] for assignment in assignments}) == 3
     assert assignments[-1]["auto_assign_sub_event"] is True
+
+    with Session(engine) as db:
+        for assignment_data in assignments:
+            assignment = db.get(
+                models.CandidateAssignment,
+                assignment_data["id"],
+            )
+            if assignment.sub_event_id is None:
+                assignment.sub_event_id = sub_events[assignment.event_id]["id"]
+            assignment.resume_score = 60.0
+            assignment.status = "shortlisted"
+        db.commit()
 
     duplicate_profile = client.post(
         f"/events/{third_event['id']}/candidates",

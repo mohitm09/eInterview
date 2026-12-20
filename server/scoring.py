@@ -1,10 +1,16 @@
 import hashlib
 import math
 import re
-from collections import Counter
 
 
 EMBEDDING_DIMENSIONS = 384
+SHORTLIST_SCORE_THRESHOLD = 60.0
+
+
+def shortlist_status_for_score(score: float | None) -> str | None:
+    if score is None:
+        return None
+    return "shortlisted" if score >= SHORTLIST_SCORE_THRESHOLD else "not_shortlisted"
 
 
 def embed_text(text: str) -> list[float]:

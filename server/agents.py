@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from collections.abc import Sequence
 
 from models import SubEvent
 from resume import ExtractedSkills, extract_skills
@@ -33,7 +34,7 @@ class RoleAssigningAgent:
     def score_roles(
         self,
         resume_embedding: list[float],
-        sub_events: list[SubEvent],
+        sub_events: Sequence[SubEvent],
     ) -> list[ScoredRole]:
         if not any(resume_embedding) or not sub_events:
             return []
@@ -53,7 +54,7 @@ class RoleAssigningAgent:
     def run(
         self,
         resume_embedding: list[float],
-        sub_events: list[SubEvent],
+        sub_events: Sequence[SubEvent],
     ) -> RoleAssignment:
         scores = self.score_roles(resume_embedding, sub_events)
         if not scores:
@@ -77,7 +78,7 @@ class ResumeProcessingWorkflow:
     def run(
         self,
         resume_text: str,
-        sub_events: list[SubEvent],
+        sub_events: Sequence[SubEvent],
         *,
         auto_assign_sub_event: bool,
         selected_sub_event_id: int | None,

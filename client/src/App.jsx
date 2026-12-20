@@ -2,6 +2,23 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import './App.css'
 
 const API_URL = import.meta.env.VITE_API_URL || '/api'
+const CANDIDATE_STATUS_LABELS = {
+  pending: 'Pending',
+  resume_processed: 'Resume processed',
+  shortlisted: 'Shortlisted for interview',
+  not_shortlisted: 'Not shortlisted',
+}
+
+/**
+ * @typedef {object} EditDraft
+ * @property {string} [name]
+ * @property {string} [title]
+ * @property {string} [job_description]
+ * @property {string} [email]
+ * @property {string} [phone]
+ * @property {string} [sub_event_id]
+ * @property {string} [password]
+ */
 
 function Toast({ toast, onDismiss }) {
   if (!toast) return null
@@ -9,7 +26,9 @@ function Toast({ toast, onDismiss }) {
   return (
     <div className={`toast ${toast.type}`} role={toast.type === 'error' ? 'alert' : 'status'}>
       <span>{toast.message}</span>
-      <button type="button" aria-label="Dismiss notification" onClick={onDismiss}>×</button>
+      <button type="button" aria-label="Dismiss notification" onClick={onDismiss}>
+        ×
+      </button>
     </div>
   )
 }
@@ -39,7 +58,7 @@ function App() {
     sub_event_id: '',
   })
   const [editing, setEditing] = useState(null)
-  const [editDraft, setEditDraft] = useState({})
+  const [editDraft, setEditDraft] = useState(/** @type {EditDraft} */ ({}))
   const [scoreDetails, setScoreDetails] = useState(null)
 
   useEffect(() => {
@@ -60,9 +79,7 @@ function App() {
     [token],
   )
   const availableCandidates = knownCandidates.filter(
-    (profile) => !candidates.some(
-      (assignment) => assignment.candidate_id === profile.id,
-    ),
+    (profile) => !candidates.some((assignment) => assignment.candidate_id === profile.id),
   )
 
   const api = useCallback(async (path, options = {}) => {
@@ -77,9 +94,10 @@ function App() {
         let message = `Request failed (${response.status})`
         try {
           const body = await response.json()
-          message = typeof body.detail === 'string'
-            ? body.detail
-            : 'Please check the submitted information.'
+          message =
+            typeof body.detail === 'string'
+              ? body.detail
+              : 'Please check the submitted information.'
         } catch {
           message = 'Please check the submitted information.'
         }
@@ -136,18 +154,21 @@ function App() {
     }
   }, [api, headers, logout, selectedEventId])
 
-  const loadEventDetails = useCallback(async (eventId) => {
-    try {
-      const [roles, people] = await Promise.all([
-        api(`/events/${eventId}/sub-events`, { headers }),
-        api(`/events/${eventId}/candidates`, { headers }),
-      ])
-      setSubEvents(roles)
-      setCandidates(people)
-    } catch (requestError) {
-      showToast('error', requestError.message)
-    }
-  }, [api, headers])
+  const loadEventDetails = useCallback(
+    async (eventId) => {
+      try {
+        const [roles, people] = await Promise.all([
+          api(`/events/${eventId}/sub-events`, { headers }),
+          api(`/events/${eventId}/candidates`, { headers }),
+        ])
+        setSubEvents(roles)
+        setCandidates(people)
+      } catch (requestError) {
+        showToast('error', requestError.message)
+      }
+    },
+    [api, headers],
+  )
 
   const loadCandidateDirectory = useCallback(async () => {
     try {
@@ -218,9 +239,10 @@ function App() {
     setLoadingTarget('candidate:create')
     try {
       const payload = {
-        sub_event_id: candidate.sub_event_id && candidate.sub_event_id !== 'auto'
-          ? Number(candidate.sub_event_id)
-          : null,
+        sub_event_id:
+          candidate.sub_event_id && candidate.sub_event_id !== 'auto'
+            ? Number(candidate.sub_event_id)
+            : null,
         auto_assign_sub_event: candidate.sub_event_id === 'auto',
       }
       if (candidateMode === 'existing') {
@@ -280,15 +302,17 @@ function App() {
   async function saveEdit(event) {
     event.preventDefault()
     setToast(null)
-    const loadingLabel = editing.type === 'subEvent'
-      ? 'Updating sub-event'
-      : editing.type === 'candidate'
-        ? 'Updating candidate'
-        : 'Updating event'
+    const loadingLabel =
+      editing.type === 'subEvent'
+        ? 'Updating sub-event'
+        : editing.type === 'candidate'
+          ? 'Updating candidate'
+          : 'Updating event'
     setLoadingTask(loadingLabel)
     setLoadingTarget(`${editing.type}:${editing.id}`)
     try {
       let path
+      /** @type {Record<string, unknown>} */
       let payload = editDraft
       let message
       if (editing.type === 'event') {
@@ -301,9 +325,10 @@ function App() {
         path = `/candidates/${editing.id}`
         payload = {
           ...editDraft,
-          sub_event_id: editDraft.sub_event_id && editDraft.sub_event_id !== 'auto'
-            ? Number(editDraft.sub_event_id)
-            : null,
+          sub_event_id:
+            editDraft.sub_event_id && editDraft.sub_event_id !== 'auto'
+              ? Number(editDraft.sub_event_id)
+              : null,
           auto_assign_sub_event: editDraft.sub_event_id === 'auto',
         }
         if (!payload.password) delete payload.password
@@ -328,27 +353,30 @@ function App() {
   }
 
   async function deleteItem(type, item) {
-    const description = type === 'event'
-      ? 'This will permanently delete the event, its sub-events, assignments, and interview data. Candidate profiles remain available.'
-      : type === 'subEvent'
-        ? 'Candidates assigned to it will become unassigned.'
-        : 'This removes the candidate from this event and deletes this event assignment’s interview data. Their profile remains available.'
+    const description =
+      type === 'event'
+        ? 'This will permanently delete the event, its sub-events, assignments, and interview data. Candidate profiles remain available.'
+        : type === 'subEvent'
+          ? 'Candidates assigned to it will become unassigned.'
+          : 'This removes the candidate from this event and deletes this event assignment’s interview data. Their profile remains available.'
     if (!window.confirm(`Delete "${item.name || item.title}"? ${description}`)) return
 
     setToast(null)
-    const loadingLabel = type === 'subEvent'
-      ? 'Deleting sub-event'
-      : type === 'candidate'
-        ? 'Deleting candidate'
-        : 'Deleting event'
+    const loadingLabel =
+      type === 'subEvent'
+        ? 'Deleting sub-event'
+        : type === 'candidate'
+          ? 'Deleting candidate'
+          : 'Deleting event'
     setLoadingTask(loadingLabel)
     setLoadingTarget(`${type}:${item.id}`)
     try {
-      const path = type === 'event'
-        ? `/events/${item.id}`
-        : type === 'subEvent'
-          ? `/sub-events/${item.id}`
-          : `/candidates/${item.id}`
+      const path =
+        type === 'event'
+          ? `/events/${item.id}`
+          : type === 'subEvent'
+            ? `/sub-events/${item.id}`
+            : `/candidates/${item.id}`
       await api(path, { method: 'DELETE', headers })
 
       if (type === 'event') {
@@ -389,9 +417,7 @@ function App() {
         headers: { Authorization: `Bearer ${token}` },
         body: form,
       })
-      const assignedSubEvent = subEvents.find(
-        (role) => role.id === result.sub_event_id,
-      )
+      const assignedSubEvent = subEvents.find((role) => role.id === result.sub_event_id)
       if (
         result.auto_assign_sub_event &&
         assignedSubEvent &&
@@ -418,10 +444,9 @@ function App() {
     setLoadingTask('Comparing resume with JDs')
     setLoadingTarget(`scores:${person.id}`)
     try {
-      const scores = await api(
-        `/events/${selectedEventId}/candidates/${person.id}/role-scores`,
-        { headers },
-      )
+      const scores = await api(`/events/${selectedEventId}/candidates/${person.id}/role-scores`, {
+        headers,
+      })
       setScoreDetails({
         candidateName: person.name,
         eventName: events.find((item) => String(item.id) === selectedEventId)?.name,
@@ -465,8 +490,13 @@ function App() {
             </label>
             <button className="primary" type="submit" disabled={pendingRequests > 0}>
               {loadingTarget === 'login' ? (
-                <span className="button-loader"><span className="loading-spinner" />Signing in…</span>
-              ) : 'Sign in'}
+                <span className="button-loader">
+                  <span className="loading-spinner" />
+                  Signing in…
+                </span>
+              ) : (
+                'Sign in'
+              )}
             </button>
           </form>
         </section>
@@ -478,12 +508,18 @@ function App() {
     <div className="app-shell">
       <aside className="sidebar">
         <div>
-          <div className="brand"><span className="brand-mark">AI</span> Interview</div>
+          <div className="brand">
+            <span className="brand-mark">AI</span> Interview
+          </div>
           <nav>
-            <button className="nav-item active" type="button">Events</button>
+            <button className="nav-item active" type="button">
+              Events
+            </button>
           </nav>
         </div>
-        <button className="logout" type="button" onClick={logout}>Sign out</button>
+        <button className="logout" type="button" onClick={logout}>
+          Sign out
+        </button>
       </aside>
 
       <main className="workspace" aria-busy={pendingRequests > 0}>
@@ -512,7 +548,9 @@ function App() {
                 {pendingRequests > 0 && !events.length ? 'Loading events…' : 'Select an event'}
               </option>
               {events.map((item) => (
-                <option key={item.id} value={item.id}>{item.name}</option>
+                <option key={item.id} value={item.id}>
+                  {item.name}
+                </option>
               ))}
             </select>
           </label>
@@ -525,8 +563,13 @@ function App() {
             />
             <button className="primary" type="submit" disabled={pendingRequests > 0}>
               {loadingTarget === 'event:create' ? (
-                <span className="button-loader"><span className="loading-spinner" />Creating event…</span>
-              ) : 'Create event'}
+                <span className="button-loader">
+                  <span className="loading-spinner" />
+                  Creating event…
+                </span>
+              ) : (
+                'Create event'
+              )}
             </button>
           </form>
           {events.find((item) => String(item.id) === selectedEventId) && (
@@ -535,21 +578,43 @@ function App() {
                 className="action-button"
                 type="button"
                 disabled={pendingRequests > 0}
-                onClick={() => startEditing('event', events.find((item) => String(item.id) === selectedEventId))}
+                onClick={() =>
+                  startEditing(
+                    'event',
+                    events.find((item) => String(item.id) === selectedEventId),
+                  )
+                }
               >
-                {loadingTarget === `event:${selectedEventId}` && loadingTask === 'Updating event' ? (
-                  <span className="button-loader"><span className="loading-spinner" />Updating event…</span>
-                ) : 'Edit event'}
+                {loadingTarget === `event:${selectedEventId}` &&
+                loadingTask === 'Updating event' ? (
+                  <span className="button-loader">
+                    <span className="loading-spinner" />
+                    Updating event…
+                  </span>
+                ) : (
+                  'Edit event'
+                )}
               </button>
               <button
                 className="action-button danger"
                 type="button"
                 disabled={pendingRequests > 0}
-                onClick={() => deleteItem('event', events.find((item) => String(item.id) === selectedEventId))}
+                onClick={() =>
+                  deleteItem(
+                    'event',
+                    events.find((item) => String(item.id) === selectedEventId),
+                  )
+                }
               >
-                {loadingTarget === `event:${selectedEventId}` && loadingTask === 'Deleting event' ? (
-                  <span className="button-loader"><span className="loading-spinner" />Deleting event…</span>
-                ) : 'Delete'}
+                {loadingTarget === `event:${selectedEventId}` &&
+                loadingTask === 'Deleting event' ? (
+                  <span className="button-loader">
+                    <span className="loading-spinner" />
+                    Deleting event…
+                  </span>
+                ) : (
+                  'Delete'
+                )}
               </button>
             </div>
           )}
@@ -574,15 +639,22 @@ function App() {
                 />
                 <textarea
                   value={subEvent.job_description}
-                  onChange={(event) => setSubEvent({ ...subEvent, job_description: event.target.value })}
+                  onChange={(event) =>
+                    setSubEvent({ ...subEvent, job_description: event.target.value })
+                  }
                   placeholder="Job description"
-                  rows="4"
+                  rows={4}
                   required
                 />
                 <button className="secondary" type="submit" disabled={pendingRequests > 0}>
                   {loadingTarget === 'subEvent:create' ? (
-                    <span className="button-loader"><span className="loading-spinner" />Creating…</span>
-                  ) : 'Add sub-event'}
+                    <span className="button-loader">
+                      <span className="loading-spinner" />
+                      Creating…
+                    </span>
+                  ) : (
+                    'Add sub-event'
+                  )}
                 </button>
               </form>
               <div className="list">
@@ -591,15 +663,37 @@ function App() {
                     <div className="list-item-heading">
                       <strong>{role.title}</strong>
                       <div className="item-actions">
-                        <button className="action-button" type="button" disabled={pendingRequests > 0} onClick={() => startEditing('subEvent', role)}>
-                          {loadingTarget === `subEvent:${role.id}` && loadingTask === 'Updating sub-event' ? (
-                            <span className="button-loader"><span className="loading-spinner" />Updating…</span>
-                          ) : 'Edit'}
+                        <button
+                          className="action-button"
+                          type="button"
+                          disabled={pendingRequests > 0}
+                          onClick={() => startEditing('subEvent', role)}
+                        >
+                          {loadingTarget === `subEvent:${role.id}` &&
+                          loadingTask === 'Updating sub-event' ? (
+                            <span className="button-loader">
+                              <span className="loading-spinner" />
+                              Updating…
+                            </span>
+                          ) : (
+                            'Edit'
+                          )}
                         </button>
-                        <button className="action-button danger" type="button" disabled={pendingRequests > 0} onClick={() => deleteItem('subEvent', role)}>
-                          {loadingTarget === `subEvent:${role.id}` && loadingTask === 'Deleting sub-event' ? (
-                            <span className="button-loader"><span className="loading-spinner" />Deleting…</span>
-                          ) : 'Delete'}
+                        <button
+                          className="action-button danger"
+                          type="button"
+                          disabled={pendingRequests > 0}
+                          onClick={() => deleteItem('subEvent', role)}
+                        >
+                          {loadingTarget === `subEvent:${role.id}` &&
+                          loadingTask === 'Deleting sub-event' ? (
+                            <span className="button-loader">
+                              <span className="loading-spinner" />
+                              Deleting…
+                            </span>
+                          ) : (
+                            'Delete'
+                          )}
                         </button>
                       </div>
                     </div>
@@ -609,8 +703,13 @@ function App() {
                 {!subEvents.length && (
                   <p className="empty">
                     {pendingRequests > 0 ? (
-                      <span className="button-loader"><span className="loading-spinner" />Loading sub-events…</span>
-                    ) : 'No sub-events yet.'}
+                      <span className="button-loader">
+                        <span className="loading-spinner" />
+                        Loading sub-events…
+                      </span>
+                    ) : (
+                      'No sub-events yet.'
+                    )}
                   </p>
                 )}
               </div>
@@ -637,7 +736,10 @@ function App() {
                   }}
                 >
                   <option value="new">Create new candidate</option>
-                  <option value="existing" disabled={candidateDirectoryLoaded && !availableCandidates.length}>
+                  <option
+                    value="existing"
+                    disabled={candidateDirectoryLoaded && !availableCandidates.length}
+                  >
                     Select existing candidate
                   </option>
                 </select>
@@ -645,11 +747,15 @@ function App() {
                   <select
                     aria-label="Existing candidate"
                     value={candidate.candidate_id}
-                    onChange={(event) => setCandidate({ ...candidate, candidate_id: event.target.value })}
+                    onChange={(event) =>
+                      setCandidate({ ...candidate, candidate_id: event.target.value })
+                    }
                     required
                   >
                     <option value="">
-                      {pendingRequests > 0 && !candidateDirectoryLoaded ? 'Loading candidates…' : 'Choose a candidate'}
+                      {pendingRequests > 0 && !candidateDirectoryLoaded
+                        ? 'Loading candidates…'
+                        : 'Choose a candidate'}
                     </option>
                     {availableCandidates.map((profile) => (
                       <option key={profile.id} value={profile.id}>
@@ -668,19 +774,25 @@ function App() {
                     <input
                       type="email"
                       value={candidate.email}
-                      onChange={(event) => setCandidate({ ...candidate, email: event.target.value })}
+                      onChange={(event) =>
+                        setCandidate({ ...candidate, email: event.target.value })
+                      }
                       placeholder="Email"
                       required
                     />
                     <input
                       value={candidate.phone}
-                      onChange={(event) => setCandidate({ ...candidate, phone: event.target.value })}
+                      onChange={(event) =>
+                        setCandidate({ ...candidate, phone: event.target.value })
+                      }
                       placeholder="Phone"
                     />
                     <input
                       type="password"
                       value={candidate.password}
-                      onChange={(event) => setCandidate({ ...candidate, password: event.target.value })}
+                      onChange={(event) =>
+                        setCandidate({ ...candidate, password: event.target.value })
+                      }
                       placeholder="Candidate password"
                       required
                     />
@@ -691,18 +803,29 @@ function App() {
                 )}
                 <select
                   value={candidate.sub_event_id}
-                  onChange={(event) => setCandidate({ ...candidate, sub_event_id: event.target.value })}
+                  onChange={(event) =>
+                    setCandidate({ ...candidate, sub_event_id: event.target.value })
+                  }
                 >
                   <option value="">Assign sub-event later</option>
                   <option value="auto">Auto-assign best match from resume</option>
                   {subEvents.map((role) => (
-                    <option key={role.id} value={role.id}>{role.title}</option>
+                    <option key={role.id} value={role.id}>
+                      {role.title}
+                    </option>
                   ))}
                 </select>
                 <button className="secondary" type="submit" disabled={pendingRequests > 0}>
                   {loadingTarget === 'candidate:create' ? (
-                    <span className="button-loader"><span className="loading-spinner" />Adding…</span>
-                  ) : candidateMode === 'existing' ? 'Assign candidate' : 'Create and assign'}
+                    <span className="button-loader">
+                      <span className="loading-spinner" />
+                      Adding…
+                    </span>
+                  ) : candidateMode === 'existing' ? (
+                    'Assign candidate'
+                  ) : (
+                    'Create and assign'
+                  )}
                 </button>
               </form>
               <div className="table-wrap">
@@ -727,21 +850,38 @@ function App() {
                         </td>
                         <td>
                           {person.sub_event_id
-                            ? subEvents.find((role) => role.id === person.sub_event_id)?.title || 'Assigned'
+                            ? subEvents.find((role) => role.id === person.sub_event_id)?.title ||
+                              'Assigned'
                             : person.auto_assign_sub_event
                               ? person.resume_path
                                 ? 'No matching role'
                                 : 'Auto-assign on resume'
                               : 'Unassigned'}
                         </td>
-                        <td><span className="status">{person.status}</span></td>
-                        <td>{typeof person.resume_score === 'number' ? `${person.resume_score.toFixed(1)}%` : 'Not scored'}</td>
+                        <td>
+                          <span className={`status ${person.status}`}>
+                            {CANDIDATE_STATUS_LABELS[person.status] || person.status}
+                          </span>
+                        </td>
+                        <td>
+                          {typeof person.resume_score === 'number'
+                            ? `${person.resume_score.toFixed(1)}%`
+                            : 'Not scored'}
+                        </td>
                         <td>{person.skills?.length ? person.skills.join(', ') : '—'}</td>
                         <td>
                           <label className="upload-button">
-                            {loadingTarget === `candidate:${person.id}` && loadingTask === 'Parsing resume' ? (
-                              <span className="button-loader"><span className="loading-spinner" />Parsing resume…</span>
-                            ) : person.resume_path ? 'Replace resume' : 'Upload resume'}
+                            {loadingTarget === `candidate:${person.id}` &&
+                            loadingTask === 'Parsing resume' ? (
+                              <span className="button-loader">
+                                <span className="loading-spinner" />
+                                Parsing resume…
+                              </span>
+                            ) : person.resume_path ? (
+                              'Replace resume'
+                            ) : (
+                              'Upload resume'
+                            )}
                             <input
                               type="file"
                               accept=".pdf,.docx"
@@ -759,18 +899,45 @@ function App() {
                               onClick={() => viewRoleScores(person)}
                             >
                               {loadingTarget === `scores:${person.id}` ? (
-                                <span className="button-loader"><span className="loading-spinner" />Scoring…</span>
-                              ) : 'View JD scores'}
+                                <span className="button-loader">
+                                  <span className="loading-spinner" />
+                                  Scoring…
+                                </span>
+                              ) : (
+                                'View JD scores'
+                              )}
                             </button>
-                            <button className="action-button" type="button" disabled={pendingRequests > 0} onClick={() => startEditing('candidate', person)}>
-                              {loadingTarget === `candidate:${person.id}` && loadingTask === 'Updating candidate' ? (
-                                <span className="button-loader"><span className="loading-spinner" />Updating…</span>
-                              ) : 'Edit'}
+                            <button
+                              className="action-button"
+                              type="button"
+                              disabled={pendingRequests > 0}
+                              onClick={() => startEditing('candidate', person)}
+                            >
+                              {loadingTarget === `candidate:${person.id}` &&
+                              loadingTask === 'Updating candidate' ? (
+                                <span className="button-loader">
+                                  <span className="loading-spinner" />
+                                  Updating…
+                                </span>
+                              ) : (
+                                'Edit'
+                              )}
                             </button>
-                            <button className="action-button danger" type="button" disabled={pendingRequests > 0} onClick={() => deleteItem('candidate', person)}>
-                              {loadingTarget === `candidate:${person.id}` && loadingTask === 'Deleting candidate' ? (
-                                <span className="button-loader"><span className="loading-spinner" />Deleting…</span>
-                              ) : 'Delete'}
+                            <button
+                              className="action-button danger"
+                              type="button"
+                              disabled={pendingRequests > 0}
+                              onClick={() => deleteItem('candidate', person)}
+                            >
+                              {loadingTarget === `candidate:${person.id}` &&
+                              loadingTask === 'Deleting candidate' ? (
+                                <span className="button-loader">
+                                  <span className="loading-spinner" />
+                                  Deleting…
+                                </span>
+                              ) : (
+                                'Delete'
+                              )}
                             </button>
                           </div>
                         </td>
@@ -781,8 +948,13 @@ function App() {
                 {!candidates.length && (
                   <p className="empty table-empty">
                     {pendingRequests > 0 ? (
-                      <span className="button-loader"><span className="loading-spinner" />Loading candidates…</span>
-                    ) : 'No candidates yet.'}
+                      <span className="button-loader">
+                        <span className="loading-spinner" />
+                        Loading candidates…
+                      </span>
+                    ) : (
+                      'No candidates yet.'
+                    )}
                   </p>
                 )}
               </div>
@@ -790,7 +962,10 @@ function App() {
           </div>
         )}
         {scoreDetails && (
-          <div className="modal-backdrop" onMouseDown={() => !pendingRequests && setScoreDetails(null)}>
+          <div
+            className="modal-backdrop"
+            onMouseDown={() => !pendingRequests && setScoreDetails(null)}
+          >
             <section
               className="edit-modal score-modal"
               role="dialog"
@@ -819,7 +994,13 @@ function App() {
                 )}
               </div>
               <div className="modal-actions score-modal-actions">
-                <button className="action-button" type="button" onClick={() => setScoreDetails(null)}>Close</button>
+                <button
+                  className="action-button"
+                  type="button"
+                  onClick={() => setScoreDetails(null)}
+                >
+                  Close
+                </button>
               </div>
             </section>
           </div>
@@ -853,7 +1034,9 @@ function App() {
                       Role title
                       <input
                         value={editDraft.title}
-                        onChange={(event) => setEditDraft({ ...editDraft, title: event.target.value })}
+                        onChange={(event) =>
+                          setEditDraft({ ...editDraft, title: event.target.value })
+                        }
                         required
                       />
                     </label>
@@ -861,8 +1044,10 @@ function App() {
                       Job description
                       <textarea
                         value={editDraft.job_description}
-                        onChange={(event) => setEditDraft({ ...editDraft, job_description: event.target.value })}
-                        rows="5"
+                        onChange={(event) =>
+                          setEditDraft({ ...editDraft, job_description: event.target.value })
+                        }
+                        rows={5}
                         required
                       />
                     </label>
@@ -874,7 +1059,9 @@ function App() {
                       Name
                       <input
                         value={editDraft.name}
-                        onChange={(event) => setEditDraft({ ...editDraft, name: event.target.value })}
+                        onChange={(event) =>
+                          setEditDraft({ ...editDraft, name: event.target.value })
+                        }
                         required
                       />
                     </label>
@@ -883,7 +1070,9 @@ function App() {
                       <input
                         type="email"
                         value={editDraft.email}
-                        onChange={(event) => setEditDraft({ ...editDraft, email: event.target.value })}
+                        onChange={(event) =>
+                          setEditDraft({ ...editDraft, email: event.target.value })
+                        }
                         required
                       />
                     </label>
@@ -891,19 +1080,25 @@ function App() {
                       Phone
                       <input
                         value={editDraft.phone}
-                        onChange={(event) => setEditDraft({ ...editDraft, phone: event.target.value })}
+                        onChange={(event) =>
+                          setEditDraft({ ...editDraft, phone: event.target.value })
+                        }
                       />
                     </label>
                     <label>
                       Sub-event
                       <select
                         value={editDraft.sub_event_id}
-                        onChange={(event) => setEditDraft({ ...editDraft, sub_event_id: event.target.value })}
+                        onChange={(event) =>
+                          setEditDraft({ ...editDraft, sub_event_id: event.target.value })
+                        }
                       >
                         <option value="">Unassigned</option>
                         <option value="auto">Auto-assign best match from resume</option>
                         {subEvents.map((role) => (
-                          <option key={role.id} value={role.id}>{role.title}</option>
+                          <option key={role.id} value={role.id}>
+                            {role.title}
+                          </option>
                         ))}
                       </select>
                     </label>
@@ -912,19 +1107,33 @@ function App() {
                       <input
                         type="password"
                         value={editDraft.password}
-                        onChange={(event) => setEditDraft({ ...editDraft, password: event.target.value })}
-                        minLength="12"
+                        onChange={(event) =>
+                          setEditDraft({ ...editDraft, password: event.target.value })
+                        }
+                        minLength={12}
                         autoComplete="new-password"
                       />
                     </label>
                   </>
                 )}
                 <div className="modal-actions">
-                  <button className="action-button" type="button" disabled={pendingRequests > 0} onClick={() => setEditing(null)}>Cancel</button>
+                  <button
+                    className="action-button"
+                    type="button"
+                    disabled={pendingRequests > 0}
+                    onClick={() => setEditing(null)}
+                  >
+                    Cancel
+                  </button>
                   <button className="primary" type="submit" disabled={pendingRequests > 0}>
                     {loadingTarget === `${editing.type}:${editing.id}` ? (
-                      <span className="button-loader"><span className="loading-spinner" />{loadingTask}…</span>
-                    ) : 'Save changes'}
+                      <span className="button-loader">
+                        <span className="loading-spinner" />
+                        {loadingTask}…
+                      </span>
+                    ) : (
+                      'Save changes'
+                    )}
                   </button>
                 </div>
               </form>
