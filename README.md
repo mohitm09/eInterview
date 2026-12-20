@@ -65,18 +65,25 @@ npm run dev
 
 ## Tests and checks
 
-Run backend tests from `server`:
+Install backend development tools from `server` with `uv sync --group dev`. Then run:
 
 ```bash
-uv run pytest
+uv run ruff check .
+uv run ruff format --check .
+uv run pyright
+uv run pytest --cov --cov-report=term-missing
 ```
 
-Build and lint the frontend from `client`:
+Install frontend dependencies from `client` with `npm ci`. Then run:
 
 ```bash
-npm run build
 npm run lint
+npm run format:check
+npm run typecheck
+npm run build
 ```
+
+GitHub Actions runs these checks for pushes and pull requests. The backend test job adds each test case and line coverage to the workflow summary, and uploads JUnit, XML coverage, and HTML coverage reports as artifacts.
 
 ## Authentication
 
@@ -120,6 +127,7 @@ Resumes are limited to 10 MB. The default `LLM_MODE=mock` extracts known technic
 - When automatic assignment is selected, the resume workflow compares the full resume with every sub-event JD and assigns the highest-scoring role. Otherwise, it scores only the manually selected role.
 - Resume processing uses a `ResumeParsingAgent` followed by a `RoleAssigningAgent`; role scoring is deterministic and does not make an additional LLM call.
 - Scores are 0–100 and specific to the event assignment.
+- Assignments scoring at least 60% are marked **Shortlisted for interview**; lower scores are marked **Not shortlisted**. Candidates must be scored and shortlisted to join or access candidate routes.
 - Admins can choose **View JD scores** on a candidate row to see the resume score for every sub-event in the selected event and which role is currently assigned.
 - `GET /events/{event_id}/candidates/ranking` returns candidates highest score first.
 - Optional `sub_event_id` filtering is supported on the ranking endpoint.
@@ -129,7 +137,7 @@ Resumes are limited to 10 MB. The default `LLM_MODE=mock` extracts known technic
 - FastAPI application with a health endpoint and local CORS configuration
 - Initial Alembic migration and SQLAlchemy models for organizations, events, candidates, interviews, questions, answers, and LLM usage
 - Dockerfiles and Compose configuration for the web app, API, and PostgreSQL/pgvector
-- GitHub Actions workflow for backend smoke tests and frontend build
+- GitHub Actions checks for linting, formatting, type checking, backend tests, coverage, and frontend build
 - Admin React shell for event setup, sub-events, candidate creation, and resume uploads
 
 Admin authentication, event and candidate management, resume processing, and resume scoring are implemented. The interview engine and reports remain planned.

@@ -33,7 +33,9 @@ class Admin(Base):
     __tablename__ = "admins"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    org_id: Mapped[int] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"))
+    org_id: Mapped[int] = mapped_column(
+        ForeignKey("organizations.id", ondelete="CASCADE")
+    )
     email: Mapped[str] = mapped_column(String(320), unique=True)
     password_hash: Mapped[str] = mapped_column(String(255))
     created_at: Mapped[datetime] = mapped_column(
@@ -45,7 +47,9 @@ class Event(Base):
     __tablename__ = "events"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    org_id: Mapped[int] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"))
+    org_id: Mapped[int] = mapped_column(
+        ForeignKey("organizations.id", ondelete="CASCADE")
+    )
     name: Mapped[str] = mapped_column(String(200))
     start_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     end_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -64,7 +68,9 @@ class SubEvent(Base):
     jd_embedding: Mapped[list[float] | None] = mapped_column(Vector(384))
     start_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     end_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    locked: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
+    locked: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false")
+    )
 
 
 class Candidate(Base):
@@ -74,7 +80,9 @@ class Candidate(Base):
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    org_id: Mapped[int] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"))
+    org_id: Mapped[int] = mapped_column(
+        ForeignKey("organizations.id", ondelete="CASCADE")
+    )
     name: Mapped[str] = mapped_column(String(200))
     email: Mapped[str] = mapped_column(String(320))
     phone: Mapped[str | None] = mapped_column(String(50))
@@ -112,7 +120,9 @@ class CandidateAssignment(Base):
     auto_assign_sub_event: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=text("false")
     )
-    status: Mapped[str] = mapped_column(String(50), default="pending", server_default="pending")
+    status: Mapped[str] = mapped_column(
+        String(50), default="pending", server_default="pending"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
@@ -167,5 +177,7 @@ class LLMUsage(Base):
     purpose: Mapped[str] = mapped_column(String(100))
     input_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     output_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
-    embedding_tokens: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    embedding_tokens: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0"
+    )
     cost: Mapped[float] = mapped_column(Float, default=0, server_default="0")

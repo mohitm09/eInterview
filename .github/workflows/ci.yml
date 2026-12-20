@@ -5,7 +5,8 @@ on:
   pull_request:
 
 jobs:
-  test-and-build:
+  backend-quality:
+    name: Backend lint, format, and types
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -13,19 +14,131 @@ jobs:
         with:
           python-version: "3.11"
           enable-cache: true
+          cache-dependency-glob: server/uv.lock
       - name: Install API dependencies
         run: uv sync --frozen --group dev
         working-directory: server
-      - name: API smoke test
-        run: uv run pytest -q
+      - name: Lint Python
+        run: uv run ruff check .
         working-directory: server
-      - name: Set up Node
-        uses: actions/setup-node@v4
+      - name: Check Python formatting
+        run: uv run ruff format --check .
+        working-directory: server
+      - name: Type-check Python
+        run: uv run pyright
+        working-directory: server
+
+  backend-tests:
+    name: Backend tests and coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.11"
+          enable-cache: true
+          cache-dependency-glob: server/uv.lock
+      - name: Install API dependencies
+        run: uv sync --frozen --group dev
+        working-directory: server
+      - name: Run tests with coverage
+        run: >-
+          uv run pytest -q
+          --junitxml=test-results.xml
+          --cov
+          --cov-report=term-missing
+          --cov-report=xml:coverage.xml
+          --cov-report=html:htmlcov
+        working-directory: server
+      - name: Add test and coverage report to job summary
+        if: always()
+        working-directory: server
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          summary_path = Path(os.environ["GITHUB_STEP_SUMMARY"])
+          test_report = Path("test-results.xml")
+          coverage_report = Path("coverage.xml")
+
+          with summary_path.open("a", encoding="utf-8") as summary:
+              summary.write("## Backend test report\n\n")
+              if test_report.exists():
+                  root = ElementTree.parse(test_report).getroot()
+                  cases = list(root.iter("testcase"))
+                  summary.write(f"**{len(cases)} test cases**\n\n")
+                  summary.write("| Test case | Result | Duration (s) |\n")
+                  summary.write("| --- | --- | ---: |\n")
+                  for case in cases:
+                      failures = case.findall("failure") + case.findall("error")
+                      result = "Failed" if failures else (
+                          "Skipped" if case.find("skipped") is not None else "Passed"
+                      )
+                      name = "::".join(
+                          part for part in (case.get("classname"), case.get("name")) if part
+                      )
+                      summary.write(
+                          f"| `{name}` | {result} | {float(case.get('time', '0')):.3f} |\n"
+                      )
+              else:
+                  summary.write("JUnit report was not produced.\n")
+
+              summary.write("\n## Backend coverage\n\n")
+              if coverage_report.exists():
+                  coverage = ElementTree.parse(coverage_report).getroot()
+                  lines_valid = int(coverage.get("lines-valid", "0"))
+                  lines_covered = int(coverage.get("lines-covered", "0"))
+                  line_rate = float(coverage.get("line-rate", "0")) * 100
+                  summary.write("| Metric | Covered | Total | Coverage |\n")
+                  summary.write("| --- | ---: | ---: | ---: |\n")
+                  summary.write(
+                      f"| Lines | {lines_covered} | {lines_valid} | {line_rate:.1f}% |\n"
+                  )
+                  branches_valid = int(coverage.get("branches-valid", "0"))
+                  if branches_valid:
+                      branches_covered = int(coverage.get("branches-covered", "0"))
+                      branch_rate = float(coverage.get("branch-rate", "0")) * 100
+                      summary.write(
+                          f"| Branches | {branches_covered} | {branches_valid} "
+                          f"| {branch_rate:.1f}% |\n"
+                      )
+              else:
+                  summary.write("Coverage report was not produced.\n")
+          PY
+      - name: Upload test and coverage reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-test-and-coverage-reports
+          path: |
+            server/test-results.xml
+            server/coverage.xml
+            server/htmlcov/
+          if-no-files-found: warn
+          retention-days: 30
+
+  frontend-quality:
+    name: Frontend lint, format, types, and build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: client
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: client/package-lock.json
       - name: Install web dependencies
-        run: cd client && npm ci
-      - name: Build web
-        run: cd client && npm run build
+        run: npm ci
+      - name: Lint JavaScript
+        run: npm run lint
+      - name: Check formatting
+        run: npm run format:check
+      - name: Type-check JavaScript
+        run: npm run typecheck
+      - name: Build web app
+        run: npm run build

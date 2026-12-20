@@ -15,7 +15,7 @@ from auth import get_db, hash_password
 from database import Base
 from main import app
 from resume import extract_resume_text, extract_skills, mock_extract_skills
-from scoring import resume_score
+from scoring import resume_score, shortlist_status_for_score
 
 
 engine = create_engine(
@@ -123,9 +123,7 @@ def test_groq_skill_extraction_uses_strict_json_schema(monkeypatch):
             200,
             request=request,
             json={
-                "choices": [
-                    {"message": {"content": '{"skills":["Python","FastAPI"]}'}}
-                ]
+                "choices": [{"message": {"content": '{"skills":["Python","FastAPI"]}'}}]
             },
         )
 
@@ -144,13 +142,21 @@ def test_groq_skill_extraction_uses_strict_json_schema(monkeypatch):
 
 def test_resume_upload_updates_candidate():
     document = Document()
-    document.add_paragraph("Developer with Python, React, Docker and PostgreSQL experience.")
+    document.add_paragraph(
+        "Developer with Python, React, Docker and PostgreSQL experience."
+    )
     output = BytesIO()
     document.save(output)
 
     response = client.post(
         f"/candidates/{candidate_id}/resume",
-        files={"resume": ("candidate.docx", output.getvalue(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+        files={
+            "resume": (
+                "candidate.docx",
+                output.getvalue(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
         headers=admin_headers(),
     )
     assert response.status_code == 200
@@ -204,7 +210,13 @@ def test_auto_assignment_selects_sub_event_with_highest_resume_score():
     document.save(output)
     response = client.post(
         f"/candidates/{candidate_id}/resume",
-        files={"resume": ("candidate.docx", output.getvalue(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+        files={
+            "resume": (
+                "candidate.docx",
+                output.getvalue(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
         headers=admin_headers(),
     )
 
@@ -213,6 +225,7 @@ def test_auto_assignment_selects_sub_event_with_highest_resume_score():
     assert result["auto_assign_sub_event"] is True
     assert result["sub_event_id"] == expected_role_id
     assert result["resume_score"] == expected_score
+    assert result["status"] == shortlist_status_for_score(expected_score)
 
     detail = client.get(f"/candidates/{candidate_id}", headers=admin_headers())
     assert detail.json()["sub_event_id"] == expected_role_id
@@ -257,7 +270,13 @@ def test_auto_assignment_uses_full_resume_even_without_extracted_skills():
     document.save(output)
     response = client.post(
         f"/candidates/{candidate_id}/resume",
-        files={"resume": ("candidate.docx", output.getvalue(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+        files={
+            "resume": (
+                "candidate.docx",
+                output.getvalue(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
         headers=admin_headers(),
     )
 
@@ -300,13 +319,20 @@ def test_manual_role_is_scored_without_auto_assignment():
     document.save(output)
     response = client.post(
         f"/candidates/{candidate_id}/resume",
-        files={"resume": ("candidate.docx", output.getvalue(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+        files={
+            "resume": (
+                "candidate.docx",
+                output.getvalue(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
         headers=admin_headers(),
     )
 
     assert response.status_code == 200
     assert response.json()["sub_event_id"] == manual_role_id
     assert response.json()["resume_score"] == expected_score
+    assert response.json()["status"] == shortlist_status_for_score(expected_score)
 
 
 def test_deleting_assignment_removes_resume_file_and_embedding():
@@ -316,7 +342,13 @@ def test_deleting_assignment_removes_resume_file_and_embedding():
     document.save(output)
     upload = client.post(
         f"/candidates/{candidate_id}/resume",
-        files={"resume": ("candidate.docx", output.getvalue(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+        files={
+            "resume": (
+                "candidate.docx",
+                output.getvalue(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
         headers=admin_headers(),
     )
     assert upload.status_code == 200
@@ -343,7 +375,13 @@ def test_deleting_assignment_removes_resume_file_and_embedding():
 def test_resume_rejects_empty_and_unsupported_files():
     empty = client.post(
         f"/candidates/{candidate_id}/resume",
-        files={"resume": ("empty.docx", b"", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+        files={
+            "resume": (
+                "empty.docx",
+                b"",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
         headers=admin_headers(),
     )
     assert empty.status_code == 400
@@ -358,7 +396,9 @@ def test_resume_rejects_empty_and_unsupported_files():
 
 def test_provider_error_is_returned_as_gateway_error(monkeypatch):
     def reject_extraction(_text):
-        request = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+        request = httpx.Request(
+            "POST", "https://api.groq.com/openai/v1/chat/completions"
+        )
         response = httpx.Response(
             404,
             request=request,
@@ -374,7 +414,13 @@ def test_provider_error_is_returned_as_gateway_error(monkeypatch):
     document.save(output)
     response = client.post(
         f"/candidates/{candidate_id}/resume",
-        files={"resume": ("candidate.docx", output.getvalue(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+        files={
+            "resume": (
+                "candidate.docx",
+                output.getvalue(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
         headers=admin_headers(),
     )
 

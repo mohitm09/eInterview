@@ -1,5 +1,12 @@
 __pycache__/
 .pytest_cache/
+.coverage
+.coverage.*
+coverage/
+coverage.*
+coverage.xml
+htmlcov/
+test-results.xml
 .venv/
 *.py[cod]
 node_modules/

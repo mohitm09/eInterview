@@ -12,7 +12,10 @@ For backend development without Docker:
 
 ```bash
 uv sync --group dev
-uv run pytest
+uv run ruff check .
+uv run ruff format --check .
+uv run pyright
+uv run pytest --cov --cov-report=term-missing
 ```
 
 Create a root `.env` from `../.env.example`, configure `DATABASE_URL`, and initialize the schema plus the first admin account:
@@ -33,3 +36,5 @@ Admins can list/create/update/delete events, manage sub-events, and manage candi
 `POST /candidates/{assignment_id}/resume` accepts a PDF or DOCX multipart file. It stores the file locally, extracts text, and writes structured extracted skills to the event assignment.
 
 When an assignment is set to auto-assign, the resume workflow uses a resume-parsing agent followed by a role-assigning agent. The role agent scores the full resume against every sub-event JD in that event and selects the highest-scoring role. Manual assignments are scored against their selected role only.
+
+Assignments with a resume score of at least 60% are marked shortlisted; scores below 60% are not shortlisted. Candidates must be scored and shortlisted to join or access candidate routes.

@@ -9,7 +9,13 @@ import models
 from auth import get_db, hash_password
 from database import Base
 from main import app
-from scoring import cosine_similarity, embed_text, embedding_match_score, resume_score
+from scoring import (
+    cosine_similarity,
+    embed_text,
+    embedding_match_score,
+    resume_score,
+    shortlist_status_for_score,
+)
 
 
 engine = create_engine(
@@ -115,15 +121,26 @@ def test_cosine_similarity_and_resume_score_are_bounded():
     assert 0.0 <= score <= 100.0
 
 
+@pytest.mark.parametrize(
+    ("score", "expected_status"),
+    [
+        (59.99, "not_shortlisted"),
+        (60.0, "shortlisted"),
+        (60.01, "shortlisted"),
+        (None, None),
+    ],
+)
+def test_shortlist_status_uses_inclusive_sixty_percent_cutoff(score, expected_status):
+    assert shortlist_status_for_score(score) == expected_status
+
+
 def test_sub_event_mapping_and_ranking():
     with Session(engine) as db:
         candidate = db.get(models.CandidateAssignment, candidate_id)
         candidate.skills = ["Python", "FastAPI", "PostgreSQL", "Docker"]
         candidate.status = "resume_processed"
         candidate.sub_event_id = db.scalar(
-            select(models.SubEvent).where(
-                models.SubEvent.title == "Python Engineer"
-            )
+            select(models.SubEvent).where(models.SubEvent.title == "Python Engineer")
         ).id
         candidate.resume_score = resume_score(
             "Python FastAPI PostgreSQL Docker",
@@ -148,9 +165,7 @@ def test_role_scores_cover_event_jds_and_mark_assigned_role():
         assignment = db.get(models.CandidateAssignment, candidate_id)
         assignment.resume_embedding = resume_embedding
         assignment.sub_event_id = db.scalar(
-            select(models.SubEvent).where(
-                models.SubEvent.title == "Python Engineer"
-            )
+            select(models.SubEvent).where(models.SubEvent.title == "Python Engineer")
         ).id
         candidate = db.get(models.Candidate, assignment.candidate_id)
         other_event = models.Event(
@@ -161,9 +176,7 @@ def test_role_scores_cover_event_jds_and_mark_assigned_role():
         db.commit()
         other_event_id = other_event.id
         roles = db.scalars(
-            select(models.SubEvent).where(
-                models.SubEvent.event_id == event_id
-            )
+            select(models.SubEvent).where(models.SubEvent.event_id == event_id)
         ).all()
         expected_scores = {
             role.title: embedding_match_score(
