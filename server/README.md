@@ -50,3 +50,8 @@ Candidate routes:
 
 - `POST /interviews/{interview_identifier}/start`
 - `GET /interviews/{interview_identifier}/next-question`
+- `POST /interviews/{interview_identifier}/answer`
+
+Answer submissions require a question ID, answer text, and optional elapsed time.
+The mock mode returns deterministic bounded scores and justifications; LiteLLM mode
+uses a strict JSON schema, low temperature, and one retry for invalid structured output.

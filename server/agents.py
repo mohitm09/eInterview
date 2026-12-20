@@ -1,5 +1,10 @@
 from dataclasses import dataclass
 from collections.abc import Sequence
+import json
+import os
+
+import httpx
+from pydantic import BaseModel, Field, ValidationError
 
 from models import SubEvent
 from resume import ExtractedSkills, extract_skills
@@ -246,3 +251,155 @@ class InterviewEngine:
             existing_embeddings=existing_embeddings,
             duplicate_threshold=self.duplicate_threshold,
         )
+
+
+class AnswerScore(BaseModel):
+    score: float = Field(ge=0.0, le=100.0)
+    justification: str = Field(min_length=1)
+
+
+def mock_score_answer(answer: str, difficulty: int = 1) -> AnswerScore:
+    text = answer.strip()
+    if not text:
+        return AnswerScore(
+            score=0.0,
+            justification="No answer was provided.",
+        )
+
+    word_count = len(text.split())
+    quality_signals = sum(
+        marker in text.casefold()
+        for marker in ("example", "because", "trade-off", "tradeoff", "test", "result")
+    )
+    score = min(100.0, 20.0 + (word_count * 2.0) + (quality_signals * 8.0))
+    score -= max(0, difficulty - 1) * 5.0
+    score = max(0.0, min(100.0, round(score, 2)))
+
+    if score >= 80:
+        justification = "The response is detailed and explains reasoning or outcomes."
+    elif score >= 50:
+        justification = (
+            "The response is relevant but could be more specific or better supported."
+        )
+    else:
+        justification = (
+            "The response is brief and does not sufficiently address the question."
+        )
+    return AnswerScore(score=score, justification=justification)
+
+
+@dataclass(frozen=True)
+class AnswerScoringResult:
+    score: AnswerScore
+    input_tokens: int
+    output_tokens: int
+    cost: float
+
+
+class AnswerScoringAgent:
+    def run(
+        self,
+        question: str,
+        answer: str,
+        *,
+        skill: str,
+        difficulty: int,
+    ) -> AnswerScoringResult:
+        mode = os.getenv("LLM_MODE", "mock").lower()
+        if mode == "mock":
+            return AnswerScoringResult(
+                score=mock_score_answer(answer, difficulty),
+                input_tokens=len(question.split()) + len(answer.split()),
+                output_tokens=len(answer.split()),
+                cost=0.0,
+            )
+
+        endpoint = os.getenv("LITELLM_URL")
+        model = os.getenv("LLM_MODEL", "openai/gpt-4o-mini")
+        api_key = os.getenv("LLM_API_KEY")
+        if not endpoint:
+            raise RuntimeError("LITELLM_URL is required when LLM_MODE is not mock")
+
+        prompt = (
+            "Score the candidate's answer from 0 to 100 using this rubric:\n"
+            "- 0-39: incorrect or missing\n"
+            "- 40-69: partially correct, relevant, limited detail\n"
+            "- 70-84: correct and reasonably detailed\n"
+            "- 85-100: excellent, specific, and well justified\n"
+            f"Skill: {skill}\nDifficulty: {difficulty}/4\n"
+            f"Question: {question}\n"
+            f"Candidate answer: {answer}"
+        )
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        last_error: Exception | None = None
+        for attempt in range(2):
+            try:
+                response = httpx.post(
+                    f"{endpoint.rstrip('/')}/chat/completions",
+                    headers=headers,
+                    json={
+                        "model": model,
+                        "messages": [
+                            {
+                                "role": "system",
+                                "content": (
+                                    "Act as an interview answer evaluator. Return only "
+                                    "the required JSON response."
+                                ),
+                            },
+                            {"role": "user", "content": prompt},
+                        ],
+                        "temperature": 0,
+                        "reasoning_effort": "low",
+                        "max_completion_tokens": 1024,
+                        "response_format": {
+                            "type": "json_schema",
+                            "json_schema": {
+                                "name": "answer_score",
+                                "strict": True,
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "score": {
+                                            "type": "number",
+                                            "minimum": 0,
+                                            "maximum": 100,
+                                        },
+                                        "justification": {"type": "string"},
+                                    },
+                                    "required": ["score", "justification"],
+                                    "additionalProperties": False,
+                                },
+                            },
+                        },
+                    },
+                    timeout=60,
+                )
+                response.raise_for_status()
+                data = response.json()
+                content = data["choices"][0]["message"]["content"]
+                score = AnswerScore.model_validate_json(content)
+                usage = data.get("usage") or {}
+                return AnswerScoringResult(
+                    score=score,
+                    input_tokens=int(usage.get("prompt_tokens", 0)),
+                    output_tokens=int(usage.get("completion_tokens", 0)),
+                    cost=float(usage.get("cost", 0.0)),
+                )
+            except (
+                httpx.HTTPError,
+                KeyError,
+                json.JSONDecodeError,
+                ValidationError,
+            ) as exc:
+                last_error = exc
+                if attempt == 0:
+                    continue
+                raise RuntimeError(
+                    "Answer scoring provider returned invalid or unusable output"
+                ) from last_error
+
+        raise RuntimeError("Answer scoring failed") from last_error

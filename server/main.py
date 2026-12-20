@@ -22,6 +22,7 @@ from auth import (
 )
 from models import (
     Admin,
+    Answer,
     Candidate,
     CandidateAssignment,
     Event,
@@ -35,6 +36,7 @@ from scoring import embed_text, shortlist_status_for_score
 from sqlalchemy.orm import Session
 
 from agents import (
+    AnswerScoringAgent,
     InterviewEngine,
     ResumeProcessingWorkflow,
     RoleAssigningAgent,
@@ -280,6 +282,20 @@ class InterviewStartResponse(BaseModel):
     started_at: datetime
     question_count: int
     question: InterviewQuestionResponse | None = None
+
+
+class InterviewAnswerRequest(BaseModel):
+    question_id: int
+    text: str = Field(min_length=1)
+    time_taken: int | None = Field(default=None, ge=0)
+
+
+class InterviewAnswerResponse(BaseModel):
+    answer_id: int
+    question_id: int
+    score: float
+    justification: str
+    time_taken: int | None = None
 
 
 def get_admin(db: Session, principal: Principal) -> Admin:
@@ -1179,4 +1195,104 @@ def next_interview_question(
         skill=question.skill,
         difficulty=question.difficulty,
         text=question.text,
+    )
+
+
+@app.post(
+    "/interviews/{interview_identifier}/answer",
+    response_model=InterviewAnswerResponse,
+)
+def submit_interview_answer(
+    interview_identifier: str,
+    payload: InterviewAnswerRequest,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_candidate),
+):
+    assignment = resolve_candidate_interview_assignment(
+        interview_identifier,
+        principal,
+        db,
+    )
+    interview = db.scalar(
+        select(Interview).where(Interview.candidate_assignment_id == assignment.id)
+    )
+    if interview is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Interview has not been started",
+        )
+
+    question = db.get(Question, payload.question_id)
+    if question is None or question.interview_id != interview.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Question not found for this interview",
+        )
+    if db.scalar(select(Answer).where(Answer.question_id == question.id)) is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Question has already been answered",
+        )
+
+    try:
+        result = AnswerScoringAgent().run(
+            question.text,
+            payload.text,
+            skill=question.skill,
+            difficulty=question.difficulty,
+        )
+    except httpx.HTTPStatusError as exc:
+        provider_detail = exc.response.text[:500] or "No response details"
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=(
+                f"Answer scoring provider returned HTTP "
+                f"{exc.response.status_code}: {provider_detail}"
+            ),
+        ) from exc
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
+        ) from exc
+
+    answer = Answer(
+        question_id=question.id,
+        text=payload.text.strip(),
+        score=result.score.score,
+        justification=result.score.justification,
+        time_taken=payload.time_taken,
+    )
+    existing_answers = db.scalars(
+        select(Answer)
+        .join(Question, Question.id == Answer.question_id)
+        .where(Question.interview_id == interview.id)
+    ).all()
+    existing_scores = [
+        existing.score for existing in existing_answers if existing.score is not None
+    ]
+    db.add(answer)
+    db.add(
+        LLMUsage(
+            interview_id=interview.id,
+            purpose="answer_validation",
+            input_tokens=result.input_tokens,
+            output_tokens=result.output_tokens,
+            embedding_tokens=0,
+            cost=result.cost,
+        )
+    )
+    interview.total_score = round(
+        sum(existing_scores + [result.score.score]) / (len(existing_scores) + 1),
+        2,
+    )
+
+    db.commit()
+    db.refresh(answer)
+    return InterviewAnswerResponse(
+        answer_id=answer.id,
+        question_id=answer.question_id,
+        score=answer.score or 0.0,
+        justification=answer.justification or "",
+        time_taken=answer.time_taken,
     )
