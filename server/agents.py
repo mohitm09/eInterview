@@ -384,7 +384,7 @@ class AnswerScoringResult:
     score: AnswerScore
     input_tokens: int
     output_tokens: int
-    cost: float
+    cost: float | None
 
 
 class AnswerScoringAgent:
@@ -400,8 +400,8 @@ class AnswerScoringAgent:
         if mode == "mock":
             return AnswerScoringResult(
                 score=mock_score_answer(answer, difficulty),
-                input_tokens=len(question.split()) + len(answer.split()),
-                output_tokens=len(answer.split()),
+                input_tokens=0,
+                output_tokens=0,
                 cost=0.0,
             )
 
@@ -474,11 +474,12 @@ class AnswerScoringAgent:
                 content = data["choices"][0]["message"]["content"]
                 score = AnswerScore.model_validate_json(content)
                 usage = data.get("usage") or {}
+                reported_cost = usage.get("cost")
                 return AnswerScoringResult(
                     score=score,
                     input_tokens=int(usage.get("prompt_tokens", 0)),
                     output_tokens=int(usage.get("completion_tokens", 0)),
-                    cost=float(usage.get("cost", 0.0)),
+                    cost=float(reported_cost) if reported_cost is not None else None,
                 )
             except (
                 httpx.HTTPError,

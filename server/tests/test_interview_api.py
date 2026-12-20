@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 import models
+from agents import AnswerScore, AnswerScoringResult
 from auth import create_access_token, get_db, hash_password
 from database import Base
 from main import app
@@ -121,6 +122,70 @@ def test_start_returns_intro_and_reuses_pending_question():
             )
             == 1
         )
+
+
+def test_interview_history_contains_saved_question_and_answer():
+    question = start_interview()["question"]
+    response = submit_answer(question["id"], text="I have relevant experience.")
+    history = client.get(
+        f"/interviews/{interview_id}/history",
+        headers=candidate_headers,
+    )
+
+    assert response.status_code == 200
+    assert history.status_code == 200
+    assert history.json()[0]["question_id"] == question["id"]
+    assert history.json()[0]["question_text"] == question["text"]
+    assert history.json()[0]["answer_text"] == "I have relevant experience."
+
+
+def test_mock_answer_scoring_logs_zero_provider_usage():
+    question = start_interview()["question"]
+    response = submit_answer(question["id"])
+    assert response.status_code == 200
+
+    with Session(engine) as db:
+        usage = db.scalar(
+            select(models.LLMUsage).where(
+                models.LLMUsage.purpose == "answer_validation"
+            )
+        )
+        assert usage is not None
+        assert usage.input_tokens == 0
+        assert usage.output_tokens == 0
+        assert usage.embedding_tokens == 0
+        assert usage.cost == 0
+
+
+def test_provider_usage_is_persisted_without_estimating_missing_cost(monkeypatch):
+    class StubScorer:
+        def run(self, *args, **kwargs):
+            return AnswerScoringResult(
+                score=AnswerScore(
+                    score=75.0,
+                    justification="The answer is clear and relevant.",
+                ),
+                input_tokens=31,
+                output_tokens=12,
+                cost=None,
+            )
+
+    monkeypatch.setattr("main.AnswerScoringAgent", StubScorer)
+    question = start_interview()["question"]
+
+    response = submit_answer(question["id"], text="A candidate answer.")
+
+    assert response.status_code == 200
+    with Session(engine) as db:
+        usage = db.scalar(
+            select(models.LLMUsage).where(
+                models.LLMUsage.purpose == "answer_validation"
+            )
+        )
+        assert usage is not None
+        assert usage.input_tokens == 31
+        assert usage.output_tokens == 12
+        assert usage.cost is None
 
 
 def test_next_question_expires_old_question_using_server_time():

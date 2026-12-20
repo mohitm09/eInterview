@@ -181,4 +181,4 @@ class LLMUsage(Base):
     embedding_tokens: Mapped[int] = mapped_column(
         Integer, default=0, server_default="0"
     )
-    cost: Mapped[float] = mapped_column(Float, default=0, server_default="0")
+    cost: Mapped[float | None] = mapped_column(Float)

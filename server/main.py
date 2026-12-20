@@ -308,6 +308,15 @@ class InterviewFinishResponse(BaseModel):
     final_status: str
 
 
+class InterviewHistoryItem(BaseModel):
+    question_id: int
+    skill: str
+    difficulty: int
+    question_text: str
+    answer_text: str | None = None
+    time_taken: int | None = None
+
+
 class ResumeDownloadResponse(BaseModel):
     signed_url: str
     expires_in: int
@@ -1235,16 +1244,6 @@ def create_next_interview_question(
         embedding=generated.embedding,
     )
     db.add(question)
-    db.add(
-        LLMUsage(
-            interview_id=interview.id,
-            purpose="question_generation",
-            input_tokens=len(generated.skill) + len(generated.text),
-            output_tokens=len(generated.text),
-            embedding_tokens=len(generated.embedding),
-            cost=0.0,
-        )
-    )
     db.commit()
     db.refresh(question)
     return question
@@ -1351,6 +1350,45 @@ def next_interview_question(
     if question is None:
         return None
     return interview_question_response(db, question)
+
+
+@app.get(
+    "/interviews/{interview_identifier}/history",
+    response_model=list[InterviewHistoryItem],
+)
+def interview_history(
+    interview_identifier: str,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_candidate),
+):
+    assignment = resolve_candidate_interview_assignment(
+        interview_identifier,
+        principal,
+        db,
+    )
+    interview = db.scalar(
+        select(Interview).where(Interview.candidate_assignment_id == assignment.id)
+    )
+    if interview is None:
+        return []
+
+    records = db.execute(
+        select(Question, Answer)
+        .outerjoin(Answer, Answer.question_id == Question.id)
+        .where(Question.interview_id == interview.id)
+        .order_by(Question.id)
+    ).all()
+    return [
+        InterviewHistoryItem(
+            question_id=question.id,
+            skill=question.skill,
+            difficulty=question.difficulty,
+            question_text=question.text,
+            answer_text=answer.text if answer is not None else None,
+            time_taken=answer.time_taken if answer is not None else None,
+        )
+        for question, answer in records
+    ]
 
 
 @app.post(

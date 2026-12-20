@@ -37,6 +37,7 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
   const [phase, setPhase] = useState('rules')
   const [question, setQuestion] = useState(null)
   const [answer, setAnswer] = useState('')
+  const [history, setHistory] = useState([])
   const [remainingSeconds, setRemainingSeconds] = useState(60)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -86,12 +87,18 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
     setPhase('interview')
   }, [])
 
+  const loadHistory = useCallback(async () => {
+    const result = await request(`/interviews/${encodeURIComponent(interviewId)}/history`)
+    setHistory(result)
+  }, [interviewId, request])
+
   const fetchNextQuestion = useCallback(async () => {
     const nextQuestion = await request(
       `/interviews/${encodeURIComponent(interviewId)}/next-question`,
     )
     showQuestion(nextQuestion)
-  }, [interviewId, request, showQuestion])
+    await loadHistory()
+  }, [interviewId, loadHistory, request, showQuestion])
 
   useEffect(() => {
     if (phase !== 'interview' || !question) return undefined
@@ -121,6 +128,7 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
         method: 'POST',
       })
       showQuestion(result.question, result.final_status)
+      await loadHistory()
     } catch (requestError) {
       setError(requestError.message)
     } finally {
@@ -234,65 +242,98 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
       )}
 
       {phase === 'interview' && question && (
-        <section className="candidate-card interview-card" aria-busy={busy}>
-          <div className="interview-topline">
-            <p className="eyebrow">
-              {question.skill === 'Introduction'
-                ? 'Introduction'
-                : `${question.skill} · Level ${question.difficulty} of 4`}
-            </p>
-            <div
-              className={`interview-timer${remainingSeconds <= 10 ? ' urgent' : ''}`}
-              role="timer"
-              aria-live="off"
-            >
-              {timeLabel}
+        <div className="candidate-interview-layout">
+          <section className="candidate-card interview-card" aria-busy={busy}>
+            <div className="interview-topline">
+              <p className="eyebrow">
+                {question.skill === 'Introduction'
+                  ? 'Introduction'
+                  : `${question.skill} · Level ${question.difficulty} of 4`}
+              </p>
+              <div
+                className={`interview-timer${remainingSeconds <= 10 ? ' urgent' : ''}`}
+                role="timer"
+                aria-live="off"
+              >
+                {timeLabel}
+              </div>
             </div>
-          </div>
-          <h1 className="interview-question">{question.text}</h1>
-          <div className="interview-controls">
-            <span className="muted">Time remaining</span>
-            {speechSupported && (
-              <button
-                className="action-button"
-                type="button"
-                disabled={busy}
-                onClick={readQuestionAloud}
-              >
-                Read question aloud
-              </button>
-            )}
-          </div>
-          <form className="candidate-answer-form" onSubmit={submitAnswer}>
-            <label htmlFor="candidate-answer">Your answer</label>
-            <textarea
-              id="candidate-answer"
-              rows={7}
-              value={answer}
-              onChange={(event) => setAnswer(event.target.value)}
-              placeholder="Type your answer here…"
-              disabled={busy || remainingSeconds === 0}
-              required
-            />
-            <div className="candidate-answer-actions">
-              <button
-                className="action-button danger"
-                type="button"
-                disabled={busy}
-                onClick={finishInterview}
-              >
-                Finish interview
-              </button>
-              <button
-                className="primary"
-                type="submit"
-                disabled={busy || remainingSeconds === 0 || !answer.trim()}
-              >
-                {busy ? 'Submitting…' : 'Submit answer'}
-              </button>
+            <h1 className="interview-question">{question.text}</h1>
+            <div className="interview-controls">
+              <span className="muted">Time remaining</span>
+              {speechSupported && (
+                <button
+                  className="action-button"
+                  type="button"
+                  disabled={busy}
+                  onClick={readQuestionAloud}
+                >
+                  Read question aloud
+                </button>
+              )}
             </div>
-          </form>
-        </section>
+            <form className="candidate-answer-form" onSubmit={submitAnswer}>
+              <label htmlFor="candidate-answer">Your answer</label>
+              <textarea
+                id="candidate-answer"
+                rows={7}
+                value={answer}
+                onChange={(event) => setAnswer(event.target.value)}
+                placeholder="Type your answer here…"
+                disabled={busy || remainingSeconds === 0}
+                required
+              />
+              <div className="candidate-answer-actions">
+                <button
+                  className="action-button danger"
+                  type="button"
+                  disabled={busy}
+                  onClick={finishInterview}
+                >
+                  Finish interview
+                </button>
+                <button
+                  className="primary"
+                  type="submit"
+                  disabled={busy || remainingSeconds === 0 || !answer.trim()}
+                >
+                  {busy ? 'Submitting…' : 'Submit answer'}
+                </button>
+              </div>
+            </form>
+          </section>
+          <aside className="candidate-card history-panel" aria-label="Question and answer history">
+            <div className="history-panel-header">
+              <div>
+                <p className="eyebrow">Session</p>
+                <h2>Q&amp;A history</h2>
+              </div>
+              <span className="count">{history.length}</span>
+            </div>
+            <div className="history-list">
+              {!history.length ? (
+                <p className="empty">Your answered questions will appear here.</p>
+              ) : (
+                [...history].reverse().map((item) => (
+                  <article className="history-item" key={item.question_id}>
+                    <strong>
+                      {item.skill === 'Introduction'
+                        ? 'Introduction'
+                        : `${item.skill} · Level ${item.difficulty}`}
+                    </strong>
+                    <p className="history-question">{item.question_text}</p>
+                    <p className={item.answer_text ? 'history-answer' : 'history-unanswered'}>
+                      {item.answer_text ||
+                        (item.time_taken >= 60
+                          ? 'No answer submitted (time expired).'
+                          : 'Awaiting your answer.')}
+                    </p>
+                  </article>
+                ))
+              )}
+            </div>
+          </aside>
+        </div>
       )}
 
       {phase === 'finished' && (

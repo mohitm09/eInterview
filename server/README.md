@@ -62,9 +62,13 @@ Candidate routes:
 - `GET /interviews/{interview_identifier}/next-question`
 - `POST /interviews/{interview_identifier}/answer`
 - `POST /interviews/{interview_identifier}/finish`
+- `GET /interviews/{interview_identifier}/history`
 
 Questions have a server-issued 60-second deadline. Expired questions are saved with
 a zero score and the interview advances; submitted elapsed time is calculated by the
 server. Answer submissions require a question ID and answer text.
 The mock mode returns deterministic bounded scores and justifications; LiteLLM mode
 uses a strict JSON schema, low temperature, and one retry for invalid structured output.
+Scoring calls are recorded in `llm_usage` with provider-reported token counts and cost.
+Unavailable provider cost is stored as unknown; mock scoring and local deterministic
+embeddings do not claim billable token usage.
