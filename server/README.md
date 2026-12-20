@@ -38,3 +38,15 @@ Admins can list/create/update/delete events, manage sub-events, and manage candi
 When an assignment is set to auto-assign, the resume workflow uses a resume-parsing agent followed by a role-assigning agent. The role agent scores the full resume against every sub-event JD in that event and selects the highest-scoring role. Manual assignments are scored against their selected role only.
 
 Assignments with a resume score of at least 60% are marked shortlisted; scores below 60% are not shortlisted. Candidates must be scored and shortlisted to join or access candidate routes.
+
+## Interview engine
+
+The interview engine is a plain Python class with no HTTP or database dependencies.
+It generates a fixed 5-skills-by-4-difficulty-levels interview and stores each
+question with a 384-dimensional embedding. Embedding cosine similarity de-duplicates
+questions within a session.
+
+Candidate routes:
+
+- `POST /interviews/{interview_identifier}/start`
+- `GET /interviews/{interview_identifier}/next-question`

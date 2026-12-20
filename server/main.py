@@ -20,12 +20,25 @@ from auth import (
     require_principal,
     verify_password,
 )
-from models import Admin, Candidate, CandidateAssignment, Event, SubEvent
+from models import (
+    Admin,
+    Candidate,
+    CandidateAssignment,
+    Event,
+    Interview,
+    LLMUsage,
+    Question,
+    SubEvent,
+)
 from resume import extract_resume_text
 from scoring import embed_text, shortlist_status_for_score
 from sqlalchemy.orm import Session
 
-from agents import ResumeProcessingWorkflow, RoleAssigningAgent
+from agents import (
+    InterviewEngine,
+    ResumeProcessingWorkflow,
+    RoleAssigningAgent,
+)
 
 app = FastAPI(title="AI Interview Portal", version="0.1.0")
 
@@ -253,6 +266,20 @@ class ResumeUploadResponse(BaseModel):
 
 class RankedCandidateResponse(CandidateResponse):
     sub_event_title: str | None = None
+
+
+class InterviewQuestionResponse(BaseModel):
+    id: int
+    skill: str
+    difficulty: int
+    text: str
+
+
+class InterviewStartResponse(BaseModel):
+    interview_id: int
+    started_at: datetime
+    question_count: int
+    question: InterviewQuestionResponse | None = None
 
 
 def get_admin(db: Session, principal: Principal) -> Admin:
@@ -956,4 +983,200 @@ async def upload_candidate_resume(
         skills=assignment.skills,
         resume_path=assignment.resume_path,
         status=assignment.status,
+    )
+
+
+def resolve_candidate_interview_assignment(
+    identifier: str,
+    principal: Principal,
+    db: Session,
+) -> CandidateAssignment:
+    assignment = db.get(CandidateAssignment, int(principal.subject))
+    if assignment is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Candidate assignment not found",
+        )
+
+    matches_subject = identifier == assignment.interview_id or identifier == str(
+        assignment.id
+    )
+    if not matches_subject:
+        interview = db.get(Interview, int(identifier)) if identifier.isdigit() else None
+        matches_subject = (
+            interview is not None and interview.candidate_assignment_id == assignment.id
+        )
+    if not matches_subject:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Interview not found for this candidate",
+        )
+    return assignment
+
+
+def interview_skills(assignment: CandidateAssignment) -> list[str]:
+    if assignment.skills:
+        return list(dict.fromkeys(assignment.skills))[:5]
+    return [
+        "Core role knowledge",
+        "Problem solving",
+        "Technical fundamentals",
+        "Communication",
+        "Teamwork",
+    ]
+
+
+def existing_question_data(
+    db: Session,
+    interview: Interview,
+) -> tuple[list[str], list[list[float]]]:
+    questions = db.scalars(
+        select(Question)
+        .where(Question.interview_id == interview.id)
+        .order_by(Question.id)
+    ).all()
+    texts = [question.text for question in questions]
+    embeddings = [
+        question.embedding for question in questions if question.embedding is not None
+    ]
+    return texts, embeddings
+
+
+def create_next_interview_question(
+    db: Session,
+    interview: Interview,
+    assignment: CandidateAssignment,
+) -> Question | None:
+    texts, embeddings = existing_question_data(db, interview)
+    engine = InterviewEngine(interview_skills(assignment))
+    generated = engine.generate_next(
+        len(texts),
+        existing_texts=texts,
+        existing_embeddings=embeddings,
+    )
+    if generated is None:
+        if interview.ended_at is None:
+            interview.ended_at = datetime.now()
+            interview.final_status = "completed"
+        db.commit()
+        return None
+
+    question = Question(
+        interview_id=interview.id,
+        skill=generated.skill,
+        difficulty=generated.difficulty,
+        text=generated.text,
+        embedding=generated.embedding,
+    )
+    db.add(question)
+    db.add(
+        LLMUsage(
+            interview_id=interview.id,
+            purpose="question_generation",
+            input_tokens=len(generated.skill) + len(generated.text),
+            output_tokens=len(generated.text),
+            embedding_tokens=len(generated.embedding),
+            cost=0.0,
+        )
+    )
+    db.commit()
+    db.refresh(question)
+    return question
+
+
+@app.post(
+    "/interviews/{interview_identifier}/start",
+    response_model=InterviewStartResponse,
+)
+def start_interview(
+    interview_identifier: str,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_candidate),
+):
+    assignment = resolve_candidate_interview_assignment(
+        interview_identifier,
+        principal,
+        db,
+    )
+    interview = db.scalar(
+        select(Interview).where(Interview.candidate_assignment_id == assignment.id)
+    )
+    if interview is None:
+        interview = Interview(
+            candidate_assignment_id=assignment.id,
+            started_at=datetime.now(),
+        )
+        db.add(interview)
+        db.commit()
+        db.refresh(interview)
+    elif interview.started_at is None:
+        interview.started_at = datetime.now()
+        db.commit()
+        db.refresh(interview)
+
+    question_count = len(
+        db.scalars(select(Question).where(Question.interview_id == interview.id)).all()
+    )
+    question = None
+    if question_count == 0:
+        question = create_next_interview_question(db, interview, assignment)
+        question_count = 1 if question is not None else 0
+    else:
+        question = db.scalar(
+            select(Question)
+            .where(Question.interview_id == interview.id)
+            .order_by(Question.id)
+            .limit(1)
+        )
+
+    return InterviewStartResponse(
+        interview_id=interview.id,
+        started_at=interview.started_at or datetime.now(),
+        question_count=question_count,
+        question=(
+            InterviewQuestionResponse(
+                id=question.id,
+                skill=question.skill,
+                difficulty=question.difficulty,
+                text=question.text,
+            )
+            if question is not None
+            else None
+        ),
+    )
+
+
+@app.get(
+    "/interviews/{interview_identifier}/next-question",
+    response_model=InterviewQuestionResponse | None,
+)
+def next_interview_question(
+    interview_identifier: str,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_candidate),
+):
+    assignment = resolve_candidate_interview_assignment(
+        interview_identifier,
+        principal,
+        db,
+    )
+    interview = db.scalar(
+        select(Interview).where(Interview.candidate_assignment_id == assignment.id)
+    )
+    if interview is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Interview has not been started",
+        )
+    if interview.ended_at is not None:
+        return None
+
+    question = create_next_interview_question(db, interview, assignment)
+    if question is None:
+        return None
+    return InterviewQuestionResponse(
+        id=question.id,
+        skill=question.skill,
+        difficulty=question.difficulty,
+        text=question.text,
     )
