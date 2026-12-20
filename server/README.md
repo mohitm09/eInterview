@@ -49,15 +49,19 @@ Assignments with a resume score of at least 60% are marked shortlisted; scores b
 ## Interview engine
 
 The interview engine is a plain Python class with no HTTP or database dependencies.
-It generates a fixed 5-skills-by-4-difficulty-levels interview and stores each
-question with a 384-dimensional embedding. Embedding cosine similarity de-duplicates
-questions within a session.
+It starts with an introduction question, then covers 5 skills across up to 4
+difficulty levels each. A score below 40 skips the remaining levels for that skill.
+Questions are stored with 384-dimensional embeddings and de-duplicated within a session.
+Repeated start/next-question requests return the current unanswered question instead
+of creating duplicates. The engine marks fully completed interviews as `completed`;
+candidate-initiated early finishes are `incomplete`.
 
 Candidate routes:
 
 - `POST /interviews/{interview_identifier}/start`
 - `GET /interviews/{interview_identifier}/next-question`
 - `POST /interviews/{interview_identifier}/answer`
+- `POST /interviews/{interview_identifier}/finish`
 
 Answer submissions require a question ID, answer text, and optional elapsed time.
 The mock mode returns deterministic bounded scores and justifications; LiteLLM mode

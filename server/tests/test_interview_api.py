@@ -1,0 +1,175 @@
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
+
+import models
+from auth import create_access_token, get_db, hash_password
+from database import Base
+from main import app
+
+
+engine = create_engine(
+    "sqlite://",
+    connect_args={"check_same_thread": False},
+    poolclass=StaticPool,
+)
+Base.metadata.create_all(engine)
+
+
+def override_db():
+    with Session(engine, autoflush=False) as db:
+        yield db
+
+
+app.dependency_overrides[get_db] = override_db
+client = TestClient(app)
+candidate_assignment_id = 0
+interview_id = ""
+candidate_headers = {}
+
+
+def setup_function():
+    global candidate_assignment_id, interview_id, candidate_headers
+    app.dependency_overrides[get_db] = override_db
+    with Session(engine) as db:
+        for table in reversed(Base.metadata.sorted_tables):
+            db.execute(table.delete())
+
+        organization = models.Organization(name="Interview Test Organization")
+        db.add(organization)
+        db.flush()
+        event = models.Event(org_id=organization.id, name="Interview Test Event")
+        db.add(event)
+        db.flush()
+        sub_event = models.SubEvent(
+            event_id=event.id,
+            title="Backend Engineer",
+            job_description="Build reliable APIs",
+        )
+        db.add(sub_event)
+        db.flush()
+        candidate = models.Candidate(
+            org_id=organization.id,
+            name="Test Candidate",
+            email="interview-candidate@example.com",
+            password_hash=hash_password("candidate-password"),
+        )
+        db.add(candidate)
+        db.flush()
+        assignment = models.CandidateAssignment(
+            candidate_id=candidate.id,
+            event_id=event.id,
+            sub_event_id=sub_event.id,
+            interview_id="INT-STATE",
+            skills=["Python", "SQL", "APIs", "Testing", "Communication"],
+            resume_score=75.0,
+            status="shortlisted",
+        )
+        db.add(assignment)
+        db.commit()
+        candidate_assignment_id = assignment.id
+        interview_id = assignment.interview_id
+
+    candidate_headers = {
+        "Authorization": (
+            f"Bearer {create_access_token(str(candidate_assignment_id), 'candidate')}"
+        )
+    }
+
+
+def start_interview():
+    response = client.post(
+        f"/interviews/{interview_id}/start",
+        headers=candidate_headers,
+    )
+    assert response.status_code == 200
+    return response.json()
+
+
+def submit_answer(question_id, text="I know."):
+    return client.post(
+        f"/interviews/{interview_id}/answer",
+        headers=candidate_headers,
+        json={"question_id": question_id, "text": text},
+    )
+
+
+def test_start_returns_intro_and_reuses_pending_question():
+    started = start_interview()
+    started_again = start_interview()
+    next_question = client.get(
+        f"/interviews/{interview_id}/next-question",
+        headers=candidate_headers,
+    )
+
+    assert started["question"]["skill"] == "Introduction"
+    assert started["question"]["difficulty"] == 0
+    assert started_again["question"]["id"] == started["question"]["id"]
+    assert next_question.json()["id"] == started["question"]["id"]
+    with Session(engine) as db:
+        assert (
+            len(
+                db.scalars(
+                    select(models.Question).where(
+                        models.Question.interview_id == started["interview_id"]
+                    )
+                ).all()
+            )
+            == 1
+        )
+
+
+def test_low_score_skips_skill_levels_and_finishes_after_last_skill():
+    question = start_interview()["question"]
+    intro_answer = submit_answer(question["id"])
+    assert intro_answer.status_code == 200
+
+    questions_seen = []
+    for expected_skill in ["Python", "SQL", "APIs", "Testing", "Communication"]:
+        response = client.get(
+            f"/interviews/{interview_id}/next-question",
+            headers=candidate_headers,
+        )
+        question = response.json()
+        assert question["skill"] == expected_skill
+        assert question["difficulty"] == 1
+        questions_seen.append(question["id"])
+        scored = submit_answer(question["id"])
+        assert scored.status_code == 200
+        assert scored.json()["score"] < 40
+
+    next_question = client.get(
+        f"/interviews/{interview_id}/next-question",
+        headers=candidate_headers,
+    )
+    assert next_question.status_code == 200
+    assert next_question.json() is None
+
+    with Session(engine) as db:
+        interview = db.scalar(
+            select(models.Interview).where(
+                models.Interview.candidate_assignment_id == candidate_assignment_id
+            )
+        )
+        assert interview.ended_at is not None
+        assert interview.final_status == "completed"
+        assert len(set(questions_seen)) == 5
+
+
+def test_manual_finish_marks_unfinished_interview_incomplete():
+    start_interview()
+    finished = client.post(
+        f"/interviews/{interview_id}/finish",
+        headers=candidate_headers,
+    )
+
+    assert finished.status_code == 200
+    assert finished.json()["final_status"] == "incomplete"
+    assert (
+        client.get(
+            f"/interviews/{interview_id}/next-question",
+            headers=candidate_headers,
+        ).json()
+        is None
+    )

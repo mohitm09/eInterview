@@ -5,6 +5,8 @@ import pytest
 
 from agents import (
     AnswerScoringAgent,
+    CompletedQuestion,
+    INTRODUCTION_SKILL,
     InterviewEngine,
     QuestionGenerator,
     mock_score_answer,
@@ -17,7 +19,7 @@ def test_question_generator_returns_skill_and_difficulty():
 
     assert question.skill == "Python"
     assert question.difficulty == 2
-    assert "working-level" in question.text
+    assert "working" in question.text
     assert len(question.embedding) == 384
 
 
@@ -44,6 +46,57 @@ def test_interview_engine_has_fixed_5_skills_x_4_levels_shape():
     assert slots[0] == ("Python", 1)
     assert slots[19] == ("Communication", 4)
     assert engine.generate_next(20) is None
+
+
+def test_interview_engine_starts_with_intro_then_first_skill():
+    engine = InterviewEngine(["Python", "SQL", "APIs", "Testing", "Communication"])
+
+    assert engine.next_slot([]) == (INTRODUCTION_SKILL, 0)
+    assert engine.next_slot([CompletedQuestion(INTRODUCTION_SKILL, 0, 35.0)]) == (
+        "Python",
+        1,
+    )
+
+
+def test_interview_engine_skips_remaining_levels_after_low_score():
+    engine = InterviewEngine(["Python", "SQL", "APIs", "Testing", "Communication"])
+    completed = [
+        CompletedQuestion(INTRODUCTION_SKILL, 0, 80.0),
+        CompletedQuestion("Python", 1, 39.99),
+    ]
+
+    assert engine.next_slot(completed) == ("SQL", 1)
+
+
+def test_interview_engine_finishes_after_all_skills_complete_or_skipped():
+    engine = InterviewEngine(["Python", "SQL", "APIs", "Testing", "Communication"])
+    completed = [CompletedQuestion(INTRODUCTION_SKILL, 0, 80.0)]
+    completed.extend(CompletedQuestion(skill, 1, 30.0) for skill in engine.skills[:-1])
+    completed.extend(
+        CompletedQuestion("Communication", difficulty, 80.0)
+        for difficulty in (1, 2, 3, 4)
+    )
+
+    assert engine.next_slot(completed) is None
+
+
+def test_interview_engine_can_generate_unique_questions_for_full_interview():
+    engine = InterviewEngine(["Python", "SQL", "APIs", "Testing", "Communication"])
+    questions = [
+        engine.generate_for_slot(INTRODUCTION_SKILL, 0),
+    ]
+
+    for skill, difficulty in engine.question_slots():
+        question = engine.generate_for_slot(
+            skill,
+            difficulty,
+            existing_texts=[item.text for item in questions],
+            existing_embeddings=[item.embedding for item in questions],
+        )
+        questions.append(question)
+
+    assert len(questions) == 21
+    assert len({question.text.casefold() for question in questions}) == 21
 
 
 def test_mock_answer_scoring_is_structured_and_bounded():

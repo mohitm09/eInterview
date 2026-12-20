@@ -37,6 +37,7 @@ from sqlalchemy.orm import Session
 
 from agents import (
     AnswerScoringAgent,
+    CompletedQuestion,
     InterviewEngine,
     ResumeProcessingWorkflow,
     RoleAssigningAgent,
@@ -297,6 +298,12 @@ class InterviewAnswerResponse(BaseModel):
     score: float
     justification: str
     time_taken: int | None = None
+
+
+class InterviewFinishResponse(BaseModel):
+    interview_id: int
+    ended_at: datetime
+    final_status: str
 
 
 class ResumeDownloadResponse(BaseModel):
@@ -1082,24 +1089,67 @@ def existing_question_data(
     return texts, embeddings
 
 
+def completed_interview_questions(
+    db: Session,
+    interview: Interview,
+) -> list[CompletedQuestion]:
+    records = db.execute(
+        select(Question.skill, Question.difficulty, Answer.score)
+        .join(Answer, Answer.question_id == Question.id)
+        .where(
+            Question.interview_id == interview.id,
+            Answer.score.is_not(None),
+        )
+        .order_by(Question.id)
+    ).all()
+    return [
+        CompletedQuestion(skill=skill, difficulty=difficulty, score=score)
+        for skill, difficulty, score in records
+        if score is not None
+    ]
+
+
+def current_unanswered_question(
+    db: Session,
+    interview: Interview,
+) -> Question | None:
+    questions = db.scalars(
+        select(Question)
+        .where(Question.interview_id == interview.id)
+        .order_by(Question.id)
+    ).all()
+    for question in questions:
+        answer = db.scalar(select(Answer.id).where(Answer.question_id == question.id))
+        if answer is None:
+            return question
+    return None
+
+
 def create_next_interview_question(
     db: Session,
     interview: Interview,
     assignment: CandidateAssignment,
 ) -> Question | None:
+    pending_question = current_unanswered_question(db, interview)
+    if pending_question is not None:
+        return pending_question
+
     texts, embeddings = existing_question_data(db, interview)
     engine = InterviewEngine(interview_skills(assignment))
-    generated = engine.generate_next(
-        len(texts),
-        existing_texts=texts,
-        existing_embeddings=embeddings,
-    )
-    if generated is None:
+    slot = engine.next_slot(completed_interview_questions(db, interview))
+    if slot is None:
         if interview.ended_at is None:
             interview.ended_at = datetime.now()
             interview.final_status = "completed"
         db.commit()
         return None
+
+    generated = engine.generate_for_slot(
+        slot[0],
+        slot[1],
+        existing_texts=texts,
+        existing_embeddings=embeddings,
+    )
 
     question = Question(
         interview_id=interview.id,
@@ -1154,20 +1204,12 @@ def start_interview(
         db.commit()
         db.refresh(interview)
 
+    question = None
+    if interview.ended_at is None:
+        question = create_next_interview_question(db, interview, assignment)
     question_count = len(
         db.scalars(select(Question).where(Question.interview_id == interview.id)).all()
     )
-    question = None
-    if question_count == 0:
-        question = create_next_interview_question(db, interview, assignment)
-        question_count = 1 if question is not None else 0
-    else:
-        question = db.scalar(
-            select(Question)
-            .where(Question.interview_id == interview.id)
-            .order_by(Question.id)
-            .limit(1)
-        )
 
     return InterviewStartResponse(
         interview_id=interview.id,
@@ -1245,6 +1287,11 @@ def submit_interview_answer(
             status_code=status.HTTP_409_CONFLICT,
             detail="Interview has not been started",
         )
+    if interview.ended_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Interview has already ended",
+        )
 
     question = db.get(Question, payload.question_id)
     if question is None or question.interview_id != interview.id:
@@ -1256,6 +1303,17 @@ def submit_interview_answer(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Question has already been answered",
+        )
+    pending_question = current_unanswered_question(db, interview)
+    if pending_question is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="There is no unanswered question",
+        )
+    if pending_question.id != question.id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Answer the current question before submitting another",
         )
 
     try:
@@ -1306,10 +1364,15 @@ def submit_interview_answer(
             cost=result.cost,
         )
     )
+    db.flush()
     interview.total_score = round(
         sum(existing_scores + [result.score.score]) / (len(existing_scores) + 1),
         2,
     )
+    engine = InterviewEngine(interview_skills(assignment))
+    if engine.next_slot(completed_interview_questions(db, interview)) is None:
+        interview.ended_at = datetime.now()
+        interview.final_status = "completed"
 
     db.commit()
     db.refresh(answer)
@@ -1319,4 +1382,44 @@ def submit_interview_answer(
         score=answer.score or 0.0,
         justification=answer.justification or "",
         time_taken=answer.time_taken,
+    )
+
+
+@app.post(
+    "/interviews/{interview_identifier}/finish",
+    response_model=InterviewFinishResponse,
+)
+def finish_interview(
+    interview_identifier: str,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_candidate),
+):
+    assignment = resolve_candidate_interview_assignment(
+        interview_identifier,
+        principal,
+        db,
+    )
+    interview = db.scalar(
+        select(Interview).where(Interview.candidate_assignment_id == assignment.id)
+    )
+    if interview is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Interview has not been started",
+        )
+    if interview.ended_at is None:
+        engine = InterviewEngine(interview_skills(assignment))
+        is_complete = (
+            current_unanswered_question(db, interview) is None
+            and engine.next_slot(completed_interview_questions(db, interview)) is None
+        )
+        interview.ended_at = datetime.now()
+        interview.final_status = "completed" if is_complete else "incomplete"
+        db.commit()
+        db.refresh(interview)
+
+    return InterviewFinishResponse(
+        interview_id=interview.id,
+        ended_at=interview.ended_at or datetime.now(),
+        final_status=interview.final_status or "incomplete",
     )
