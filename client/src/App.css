@@ -546,6 +546,67 @@ td small {
 .score-modal-actions {
   padding: 0 22px 20px;
 }
+.resume-modal {
+  display: flex;
+  width: min(1000px, 100%);
+  height: min(900px, calc(100vh - 48px));
+  max-height: calc(100vh - 48px);
+  flex-direction: column;
+  overflow: hidden;
+}
+.resume-modal-header {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--line);
+}
+.resume-modal-header h2 {
+  padding: 0;
+  font-size: 20px;
+}
+.resume-modal-header p {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+.resume-preview-frame {
+  width: 100%;
+  min-height: 0;
+  flex: 1 1 auto;
+  border: 0;
+  background: #e5e7eb;
+}
+.resume-preview-fallback {
+  display: grid;
+  flex: 1 1 auto;
+  align-content: center;
+  justify-items: center;
+  gap: 12px;
+  padding: 24px;
+  color: var(--muted);
+}
+.resume-preview-fallback p {
+  margin: 0;
+}
+.resume-download-link {
+  border-radius: 8px;
+  padding: 10px 14px;
+  font-weight: 750;
+  text-decoration: none;
+}
+.resume-modal-footer {
+  display: flex;
+  flex: 0 0 auto;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 12px;
+}
 
 @media (max-width: 980px) {
   .app-shell {
@@ -601,5 +662,16 @@ td small {
   }
   .login-card {
     padding: 28px 22px;
+  }
+  .modal-backdrop {
+    padding: 12px;
+  }
+  .resume-modal {
+    height: calc(100vh - 24px);
+    max-height: calc(100vh - 24px);
+  }
+  .resume-modal-footer {
+    align-items: flex-start;
+    flex-direction: column;
   }
 }

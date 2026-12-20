@@ -60,6 +60,7 @@ function App() {
   const [editing, setEditing] = useState(null)
   const [editDraft, setEditDraft] = useState(/** @type {EditDraft} */ ({}))
   const [scoreDetails, setScoreDetails] = useState(null)
+  const [resumePreview, setResumePreview] = useState(null)
 
   useEffect(() => {
     if (!toast) return undefined
@@ -139,6 +140,7 @@ function App() {
     setKnownCandidates([])
     setCandidateDirectoryLoaded(false)
     setScoreDetails(null)
+    setResumePreview(null)
   }, [])
 
   const loadEvents = useCallback(async () => {
@@ -451,6 +453,26 @@ function App() {
         candidateName: person.name,
         eventName: events.find((item) => String(item.id) === selectedEventId)?.name,
         scores,
+      })
+    } catch (requestError) {
+      showToast('error', requestError.message)
+    } finally {
+      setLoadingTask('')
+      setLoadingTarget('')
+    }
+  }
+
+  async function viewCandidateResume(person) {
+    setToast(null)
+    setLoadingTask('Loading resume')
+    setLoadingTarget(`resume:${person.id}`)
+    try {
+      const result = await api(`/candidates/${person.id}/resume/download`, { headers })
+      setResumePreview({
+        candidateName: person.name,
+        resumePath: person.resume_path,
+        signedUrl: result.signed_url,
+        expiresIn: result.expires_in,
       })
     } catch (requestError) {
       showToast('error', requestError.message)
@@ -895,6 +917,21 @@ function App() {
                             <button
                               className="action-button"
                               type="button"
+                              disabled={pendingRequests > 0 || !person.resume_path}
+                              onClick={() => viewCandidateResume(person)}
+                            >
+                              {loadingTarget === `resume:${person.id}` ? (
+                                <span className="button-loader">
+                                  <span className="loading-spinner" />
+                                  Loading…
+                                </span>
+                              ) : (
+                                'View resume'
+                              )}
+                            </button>
+                            <button
+                              className="action-button"
+                              type="button"
                               disabled={pendingRequests > 0}
                               onClick={() => viewRoleScores(person)}
                             >
@@ -1002,6 +1039,59 @@ function App() {
                   Close
                 </button>
               </div>
+            </section>
+          </div>
+        )}
+        {resumePreview && (
+          <div className="modal-backdrop" onMouseDown={() => setResumePreview(null)}>
+            <section
+              className="edit-modal resume-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="resume-preview-title"
+              onMouseDown={(event) => event.stopPropagation()}
+            >
+              <header className="resume-modal-header">
+                <div>
+                  <h2 id="resume-preview-title">Candidate resume</h2>
+                  <p>{resumePreview.candidateName}</p>
+                </div>
+                <button
+                  className="action-button"
+                  type="button"
+                  aria-label="Close resume preview"
+                  onClick={() => setResumePreview(null)}
+                >
+                  Close
+                </button>
+              </header>
+              {resumePreview.resumePath.toLowerCase().endsWith('.pdf') ? (
+                <iframe
+                  className="resume-preview-frame"
+                  src={resumePreview.signedUrl}
+                  title={`${resumePreview.candidateName} resume preview`}
+                />
+              ) : (
+                <div className="resume-preview-fallback">
+                  <p>Inline preview is available for PDF resumes.</p>
+                  <a
+                    className="secondary resume-download-link"
+                    href={resumePreview.signedUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    Open or download resume
+                  </a>
+                </div>
+              )}
+              <footer className="resume-modal-footer">
+                <span>
+                  Secure preview link expires in {Math.ceil(resumePreview.expiresIn / 60)} minutes.
+                </span>
+                <a href={resumePreview.signedUrl} target="_blank" rel="noreferrer">
+                  Open in new tab
+                </a>
+              </footer>
             </section>
           </div>
         )}

@@ -1,7 +1,7 @@
 from datetime import datetime
-import os
 from pathlib import Path
 from secrets import token_hex
+import mimetypes
 from fastapi import Depends, FastAPI, File, HTTPException, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 import httpx
@@ -41,6 +41,7 @@ from agents import (
     ResumeProcessingWorkflow,
     RoleAssigningAgent,
 )
+from storage import create_resume_signed_url, delete_resume, upload_resume
 
 app = FastAPI(title="AI Interview Portal", version="0.1.0")
 
@@ -298,6 +299,11 @@ class InterviewAnswerResponse(BaseModel):
     time_taken: int | None = None
 
 
+class ResumeDownloadResponse(BaseModel):
+    signed_url: str
+    expires_in: int
+
+
 def get_admin(db: Session, principal: Principal) -> Admin:
     admin = db.scalar(select(Admin).where(Admin.id == int(principal.subject)))
     if admin is None:
@@ -345,27 +351,6 @@ def get_org_candidate_assignment(
         )
     get_org_event(db, assignment.event_id, admin)
     return assignment
-
-
-def get_stored_resume_path(resume_path: str | None) -> Path | None:
-    if resume_path is None:
-        return None
-
-    storage_root = Path(os.getenv("RESUME_STORAGE_DIR", "storage/resumes")).resolve()
-    stored_path = Path(resume_path).resolve()
-    try:
-        relative_path = stored_path.relative_to(storage_root)
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Resume path is outside the configured storage directory",
-        ) from exc
-    if relative_path == Path("."):
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Resume path does not identify a file",
-        )
-    return stored_path
 
 
 def candidate_assignment_response(
@@ -900,17 +885,17 @@ def delete_candidate(
 ):
     admin = get_admin(db, principal)
     assignment = get_org_candidate_assignment(db, assignment_id, admin)
-    stored_resume_path = get_stored_resume_path(assignment.resume_path)
-    db.delete(assignment)
-    db.commit()
-    if stored_resume_path is not None:
+    resume_path = assignment.resume_path
+    if resume_path is not None:
         try:
-            stored_resume_path.unlink(missing_ok=True)
-        except OSError as exc:
+            delete_resume(resume_path)
+        except (httpx.HTTPError, RuntimeError) as exc:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="Assignment deleted, but its resume file could not be removed",
             ) from exc
+    db.delete(assignment)
+    db.commit()
 
 
 @app.post("/candidates/{assignment_id}/resume", response_model=ResumeUploadResponse)
@@ -969,14 +954,24 @@ async def upload_candidate_resume(
             ),
         ) from exc
 
-    storage_root = Path(os.getenv("RESUME_STORAGE_DIR", "storage/resumes"))
-    storage_root.mkdir(parents=True, exist_ok=True)
     suffix = Path(resume.filename).suffix.lower()
-    stored_name = f"{assignment.id}_{token_hex(8)}{suffix}"
-    stored_path = storage_root / stored_name
-    stored_path.write_bytes(content)
-
-    assignment.resume_path = str(stored_path).replace("\\", "/")
+    object_name = f"{assignment.id}/{token_hex(8)}{suffix}"
+    content_type = (
+        mimetypes.guess_type(resume.filename)[0]
+        or resume.content_type
+        or "application/octet-stream"
+    )
+    try:
+        assignment.resume_path = upload_resume(
+            object_name,
+            content,
+            content_type=content_type,
+        )
+    except (httpx.HTTPError, RuntimeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Resume could not be stored in Supabase: {exc}",
+        ) from exc
     assignment.skills = sorted(set(result.skills), key=str.casefold)
     assignment.resume_embedding = result.resume_embedding
     role_assignment = result.role_assignment
@@ -1000,6 +995,35 @@ async def upload_candidate_resume(
         resume_path=assignment.resume_path,
         status=assignment.status,
     )
+
+
+@app.get(
+    "/candidates/{assignment_id}/resume/download",
+    response_model=ResumeDownloadResponse,
+)
+def download_candidate_resume(
+    assignment_id: int,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_admin),
+):
+    admin = get_admin(db, principal)
+    assignment = get_org_candidate_assignment(db, assignment_id, admin)
+    if not assignment.resume_path:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Candidate resume not found",
+        )
+    try:
+        signed_url = create_resume_signed_url(
+            assignment.resume_path,
+            expires_in=3600,
+        )
+    except (httpx.HTTPError, RuntimeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Signed resume URL could not be created: {exc}",
+        ) from exc
+    return ResumeDownloadResponse(signed_url=signed_url, expires_in=3600)
 
 
 def resolve_candidate_interview_assignment(

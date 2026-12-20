@@ -33,7 +33,14 @@ Admins can list/create/update/delete events, manage sub-events, and manage candi
 
 ## Resume upload
 
-`POST /candidates/{assignment_id}/resume` accepts a PDF or DOCX multipart file. It stores the file locally, extracts text, and writes structured extracted skills to the event assignment.
+`POST /candidates/{assignment_id}/resume` accepts a PDF or DOCX multipart file. It uploads the file to Supabase Storage, extracts text, and writes structured extracted skills to the event assignment.
+
+When Supabase Storage is configured, resumes are uploaded to the private
+`SUPABASE_RESUME_BUCKET` bucket and `SUPABASE_RESUME_PREFIX` folder.
+With `eInterview` and `resumes`, files are stored below `eInterview/resumes`.
+`resume_path` stores the bucket object key.
+Use `GET /candidates/{assignment_id}/resume/download` to receive a short-lived
+signed URL. The server never stores a public resume URL.
 
 When an assignment is set to auto-assign, the resume workflow uses a resume-parsing agent followed by a role-assigning agent. The role agent scores the full resume against every sub-event JD in that event and selects the highest-scoring role. Manual assignments are scored against their selected role only.
 

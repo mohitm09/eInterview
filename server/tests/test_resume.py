@@ -1,6 +1,4 @@
 from io import BytesIO
-from pathlib import Path
-
 import pytest
 from docx import Document
 from sqlalchemy import create_engine
@@ -42,6 +40,20 @@ def setup_function(tmp_path, monkeypatch):
     app.dependency_overrides[get_db] = override_db
     monkeypatch.setenv("LLM_MODE", "mock")
     monkeypatch.setenv("RESUME_STORAGE_DIR", str(tmp_path))
+    monkeypatch.setenv("SUPABASE_URL", "https://project.supabase.co")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "test-service-role")
+    monkeypatch.setenv("SUPABASE_RESUME_BUCKET", "eInterview")
+    monkeypatch.setenv("SUPABASE_RESUME_PREFIX", "resumes")
+
+    def fake_upload(object_name, content, *, content_type):
+        return f"eInterview/resumes/{object_name}"
+
+    def fake_signed_url(resume_path, expires_in=3600):
+        return "https://project.supabase.co/storage/v1/object/sign/resumes/test.docx"
+
+    monkeypatch.setattr("main.upload_resume", fake_upload)
+    monkeypatch.setattr("main.delete_resume", lambda resume_path: None)
+    monkeypatch.setattr("main.create_resume_signed_url", fake_signed_url)
 
     with Session(engine) as db:
         for table in reversed(Base.metadata.sorted_tables):
@@ -171,6 +183,14 @@ def test_resume_upload_updates_candidate():
     detail = client.get(f"/candidates/{candidate_id}", headers=admin_headers())
     assert detail.status_code == 200
     assert detail.json()["skills"] == body["skills"]
+
+    download = client.get(
+        f"/candidates/{candidate_id}/resume/download",
+        headers=admin_headers(),
+    )
+    assert download.status_code == 200
+    assert download.json()["expires_in"] == 3600
+    assert "/storage/v1/" in download.json()["signed_url"]
 
 
 def test_auto_assignment_selects_sub_event_with_highest_resume_score():
@@ -335,7 +355,7 @@ def test_manual_role_is_scored_without_auto_assignment():
     assert response.json()["status"] == shortlist_status_for_score(expected_score)
 
 
-def test_deleting_assignment_removes_resume_file_and_embedding():
+def test_deleting_assignment_removes_resume_file_and_embedding(monkeypatch):
     document = Document()
     document.add_paragraph("Python FastAPI backend development.")
     output = BytesIO()
@@ -352,8 +372,10 @@ def test_deleting_assignment_removes_resume_file_and_embedding():
         headers=admin_headers(),
     )
     assert upload.status_code == 200
-    resume_path = Path(upload.json()["resume_path"])
-    assert resume_path.exists()
+    resume_path = upload.json()["resume_path"]
+    assert resume_path.startswith("eInterview/resumes/")
+    deleted_paths = []
+    monkeypatch.setattr("main.delete_resume", deleted_paths.append)
 
     with Session(engine) as db:
         assignment = db.get(models.CandidateAssignment, candidate_id)
@@ -366,10 +388,38 @@ def test_deleting_assignment_removes_resume_file_and_embedding():
     )
 
     assert deleted.status_code == 204
-    assert not resume_path.exists()
+    assert deleted_paths == [resume_path]
     with Session(engine) as db:
         assert db.get(models.CandidateAssignment, candidate_id) is None
         assert db.get(models.Candidate, profile_id) is not None
+
+
+def test_assignment_is_retained_when_resume_delete_fails(monkeypatch):
+    with Session(engine) as db:
+        assignment = db.get(models.CandidateAssignment, candidate_id)
+        assignment.resume_path = "eInterview/resumes/1/resume.pdf"
+        db.commit()
+
+    def fail_delete(resume_path):
+        request = httpx.Request(
+            "DELETE", "https://project.supabase.co/storage/v1/object"
+        )
+        response = httpx.Response(403, request=request)
+        raise httpx.HTTPStatusError(
+            "Storage deletion denied",
+            request=request,
+            response=response,
+        )
+
+    monkeypatch.setattr("main.delete_resume", fail_delete)
+    deleted = client.delete(
+        f"/candidates/{candidate_id}",
+        headers=admin_headers(),
+    )
+
+    assert deleted.status_code == 500
+    with Session(engine) as db:
+        assert db.get(models.CandidateAssignment, candidate_id) is not None
 
 
 def test_resume_rejects_empty_and_unsupported_files():
