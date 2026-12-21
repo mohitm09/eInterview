@@ -56,6 +56,11 @@ app = FastAPI(title="AI Interview Portal", version="0.1.0")
 INTERVIEW_QUESTION_SECONDS = 60
 MAX_INTERVIEW_RECORDING_BYTES = 10 * 1024 * 1024
 
+
+class CandidateJoinResponse(TokenResponse):
+    candidate_name: str
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://localhost"],
@@ -81,7 +86,7 @@ def admin_login(payload: AdminLoginRequest, db: Session = Depends(get_db)):
     return TokenResponse(access_token=create_access_token(str(admin.id), "admin"))
 
 
-@app.post("/auth/candidate/join", response_model=TokenResponse)
+@app.post("/auth/candidate/join", response_model=CandidateJoinResponse)
 def candidate_join(payload: CandidateJoinRequest, db: Session = Depends(get_db)):
     assignment = db.scalar(
         select(CandidateAssignment).where(
@@ -112,8 +117,9 @@ def candidate_join(payload: CandidateJoinRequest, db: Session = Depends(get_db))
             else "Candidate is not shortlisted for an interview"
         )
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
-    return TokenResponse(
-        access_token=create_access_token(str(assignment.id), "candidate")
+    return CandidateJoinResponse(
+        access_token=create_access_token(str(assignment.id), "candidate"),
+        candidate_name=candidate.name,
     )
 
 
@@ -250,6 +256,7 @@ class CandidateResponse(BaseModel):
     status: str
     recording_available: bool = False
     interview_started: bool = False
+    interview_status: str = "not_started"
 
 
 class CandidateDirectoryResponse(BaseModel):
@@ -417,6 +424,13 @@ def candidate_assignment_response(
         if interview is not None
         else False
     )
+    interview_status = (
+        "not_started"
+        if interview is None or interview.started_at is None
+        else "interview_completed"
+        if interview.ended_at is not None
+        else "interview_started"
+    )
     return CandidateResponse(
         id=assignment.id,
         candidate_id=candidate.id,
@@ -433,6 +447,7 @@ def candidate_assignment_response(
         status=assignment.status,
         recording_available=recording_available,
         interview_started=interview is not None and interview.started_at is not None,
+        interview_status=interview_status,
     )
 
 

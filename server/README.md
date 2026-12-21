@@ -83,6 +83,8 @@ the candidate list using a short-lived signed URL.
 Once an interview starts, its share link is disabled in the admin UI. Admins can
 refresh it to remove the questions, answers, scoring usage, and Supabase recording;
 the same interview link then becomes available again.
+Admin candidate responses report `not_started`, `interview_started`, or
+`interview_completed` independently of the resume shortlist status.
 The mock mode returns deterministic bounded scores and justifications; LiteLLM mode
 uses a strict JSON schema, low temperature, and one retry for invalid structured output.
 Scoring calls are recorded in `llm_usage` with provider-reported token counts and cost.

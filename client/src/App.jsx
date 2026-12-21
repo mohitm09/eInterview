@@ -10,6 +10,11 @@ const CANDIDATE_STATUS_LABELS = {
   shortlisted: 'Shortlisted for interview',
   not_shortlisted: 'Not shortlisted',
 }
+const INTERVIEW_STATUS_LABELS = {
+  not_started: 'Not started',
+  interview_started: 'Interview started',
+  interview_completed: 'Interview completed',
+}
 
 /**
  * @typedef {object} EditDraft
@@ -57,7 +62,76 @@ function Toast({ toast, onDismiss }) {
   )
 }
 
-function CandidateInterview({ token, interviewId, onSignOut }) {
+function InterviewCallStage({
+  stream,
+  candidateName,
+  recordingStatus,
+  aiSpeaking,
+  isIntroduction,
+}) {
+  const previewRef = useRef(null)
+
+  useEffect(() => {
+    const video = previewRef.current
+    if (!video) return undefined
+    video.srcObject = stream
+    return () => {
+      video.srcObject = null
+    }
+  }, [stream])
+
+  return (
+    <section className="interview-call-stage" aria-label="Interview video call">
+      <article className="call-participant candidate-video-tile">
+        {stream ? (
+          <video
+            className="candidate-camera-preview"
+            ref={previewRef}
+            autoPlay
+            playsInline
+            muted
+            aria-label="Your camera preview"
+          />
+        ) : (
+          <div className="camera-placeholder">
+            <span className="camera-placeholder-icon" aria-hidden="true">
+              ◉
+            </span>
+            <span>Camera preview appears here when the interview begins</span>
+          </div>
+        )}
+        <div className="call-participant-label">
+          <strong>{candidateName || 'You'}</strong>
+          {recordingStatus === 'recording' && (
+            <span className="recording-live-label">
+              <span /> REC
+            </span>
+          )}
+        </div>
+      </article>
+      <article className={`call-participant ai-video-tile${aiSpeaking ? ' speaking' : ''}`}>
+        <img
+          className="ai-interviewer-avatar"
+          src="/nova-interviewer.svg"
+          alt="Nova, your AI interviewer"
+        />
+        <div className="ai-interviewer-name">
+          <strong>Nova</strong>
+          <span>AI Interviewer</span>
+        </div>
+        <span className="ai-interviewer-state">{aiSpeaking ? 'Speaking' : 'Ready to listen'}</span>
+        {isIntroduction && (
+          <p className="ai-greeting">
+            Hi {candidateName || 'there'}, I&apos;m Nova, your AI-assisted interview bot. Let&apos;s
+            start the interview with your brief introduction.
+          </p>
+        )}
+      </article>
+    </section>
+  )
+}
+
+function CandidateInterview({ token, interviewId, candidateName, onSignOut }) {
   const [phase, setPhase] = useState('rules')
   const [question, setQuestion] = useState(null)
   const [answer, setAnswer] = useState('')
@@ -67,6 +141,8 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
   const [recordingConsent, setRecordingConsent] = useState(false)
   const [recordingStatus, setRecordingStatus] = useState('idle')
   const [recordingBytes, setRecordingBytes] = useState(0)
+  const [cameraPreviewStream, setCameraPreviewStream] = useState(null)
+  const [aiSpeaking, setAiSpeaking] = useState(false)
   const [timerStarting, setTimerStarting] = useState(false)
   const [recognizing, setRecognizing] = useState(false)
   const [interimTranscript, setInterimTranscript] = useState('')
@@ -190,6 +266,7 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
         frameRate: { ideal: 1, max: 1 },
       },
     })
+    setCameraPreviewStream(cameraStream)
 
     let recordingStream
     try {
@@ -259,6 +336,7 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
         }
         recordingStreamsRef.current = []
         mediaRecorderRef.current = null
+        setCameraPreviewStream(null)
 
         const recording = new Blob(recordingChunksRef.current, { type: 'video/webm' })
         recordingBlobRef.current = recording
@@ -300,6 +378,7 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
       }
       for (const track of recordingStream?.getTracks() || []) track.stop()
       for (const track of cameraStream.getTracks()) track.stop()
+      setCameraPreviewStream(null)
       mediaRecorderRef.current = null
       recordingStreamsRef.current = []
       throw recordingError
@@ -308,6 +387,7 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
 
   const showQuestion = useCallback((nextQuestion, completedStatus = 'completed') => {
     activeQuestionIdRef.current = nextQuestion?.id ?? null
+    setAiSpeaking(false)
     setAnswer('')
     answerTextRef.current = ''
     setInterimTranscript('')
@@ -466,6 +546,7 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
 
   const questionId = question?.id
   const questionText = question?.text
+  const questionSkill = question?.skill
 
   useEffect(() => {
     if (phase !== 'interview' || !questionId || !questionText) return undefined
@@ -473,11 +554,18 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
     if (!speechSupported) return undefined
 
     window.speechSynthesis.cancel()
-    const utterance = new SpeechSynthesisUtterance(questionText)
+    const spokenQuestion =
+      questionSkill === 'Introduction'
+        ? `Hi ${candidateName || 'there'}, I am Nova, your AI-assisted interview bot. Let's start the interview with your brief introduction. ${questionText}`
+        : questionText
+    const utterance = new SpeechSynthesisUtterance(spokenQuestion)
+    utterance.onstart = () => setAiSpeaking(true)
     utterance.onend = () => {
+      setAiSpeaking(false)
       void startQuestionTimer(questionId)
     }
     utterance.onerror = () => {
+      setAiSpeaking(false)
       if (timerStartedQuestionId.current !== questionId) {
         setSpeechMessage('Question audio could not play. Start the timer when ready.')
       }
@@ -485,11 +573,20 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
     window.speechSynthesis.speak(utterance)
 
     return () => {
+      utterance.onstart = null
       utterance.onend = null
       utterance.onerror = null
       window.speechSynthesis.cancel()
     }
-  }, [phase, questionId, questionText, speechSupported, startQuestionTimer])
+  }, [
+    candidateName,
+    phase,
+    questionId,
+    questionSkill,
+    questionText,
+    speechSupported,
+    startQuestionTimer,
+  ])
 
   useEffect(() => {
     if (phase !== 'interview' || !question?.deadline_at) return undefined
@@ -601,6 +698,7 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
       setFinalStatus(result.final_status)
       setQuestion(null)
       setPhase('finished')
+      setAiSpeaking(false)
       if (speechSupported) window.speechSynthesis.cancel()
     } catch (requestError) {
       setError(requestError.message)
@@ -643,6 +741,15 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
         toast={error ? { type: 'error', message: error } : null}
         onDismiss={() => setError('')}
       />
+      {phase !== 'finished' && (
+        <InterviewCallStage
+          stream={cameraPreviewStream}
+          candidateName={candidateName}
+          recordingStatus={recordingStatus}
+          aiSpeaking={aiSpeaking}
+          isIntroduction={question?.skill === 'Introduction'}
+        />
+      )}
 
       {phase === 'rules' && (
         <section className="candidate-card">
@@ -908,6 +1015,9 @@ function App() {
   const [candidateInterviewId, setCandidateInterviewId] = useState(
     () => (inviteInterviewId ? '' : localStorage.getItem('candidate_interview_id')) || '',
   )
+  const [candidateName, setCandidateName] = useState(
+    () => (inviteInterviewId ? '' : localStorage.getItem('candidate_name')) || '',
+  )
   const [authMode, setAuthMode] = useState(() => (inviteInterviewId ? 'candidate' : 'admin'))
   const [login, setLogin] = useState({ email: '', password: '' })
   const [candidateJoin, setCandidateJoin] = useState({
@@ -1025,7 +1135,9 @@ function App() {
       })
       localStorage.setItem('candidate_token', body.access_token)
       localStorage.setItem('candidate_interview_id', interviewId)
+      localStorage.setItem('candidate_name', body.candidate_name)
       setCandidateInterviewId(interviewId)
+      setCandidateName(body.candidate_name)
       setCandidateToken(body.access_token)
     } catch (requestError) {
       showToast('error', requestError.message)
@@ -1048,8 +1160,10 @@ function App() {
   function logoutCandidate() {
     localStorage.removeItem('candidate_token')
     localStorage.removeItem('candidate_interview_id')
+    localStorage.removeItem('candidate_name')
     setCandidateToken('')
     setCandidateInterviewId('')
+    setCandidateName('')
     setCandidateJoin({ interview_id: '', password: '' })
     setAuthMode('admin')
   }
@@ -1109,6 +1223,14 @@ function App() {
 
   useEffect(() => {
     if (token && !candidateToken && selectedEventId) void loadEventDetails(selectedEventId)
+  }, [candidateToken, loadEventDetails, selectedEventId, token])
+
+  useEffect(() => {
+    if (!token || candidateToken || !selectedEventId) return undefined
+    const intervalId = window.setInterval(() => {
+      void loadEventDetails(selectedEventId)
+    }, 10000)
+    return () => window.clearInterval(intervalId)
   }, [candidateToken, loadEventDetails, selectedEventId, token])
 
   async function createEvent(event) {
@@ -1453,6 +1575,7 @@ function App() {
       <CandidateInterview
         token={candidateToken}
         interviewId={candidateInterviewId}
+        candidateName={candidateName}
         onSignOut={logoutCandidate}
       />
     )
@@ -1884,7 +2007,8 @@ function App() {
                     <tr>
                       <th>Candidate</th>
                       <th>Sub-event</th>
-                      <th>Status</th>
+                      <th>Candidate status</th>
+                      <th>Interview status</th>
                       <th>Resume score</th>
                       <th>Skills</th>
                       <th>Resume</th>
@@ -1912,6 +2036,12 @@ function App() {
                         <td>
                           <span className={`status ${person.status}`}>
                             {CANDIDATE_STATUS_LABELS[person.status] || person.status}
+                          </span>
+                        </td>
+                        <td>
+                          <span className={`status interview-status ${person.interview_status}`}>
+                            {INTERVIEW_STATUS_LABELS[person.interview_status] ||
+                              person.interview_status}
                           </span>
                         </td>
                         <td>
@@ -1970,7 +2100,10 @@ function App() {
                             <button
                               className="action-button"
                               type="button"
-                              disabled={pendingRequests > 0 || !person.interview_started}
+                              disabled={
+                                pendingRequests > 0 ||
+                                (!person.interview_started && !person.recording_available)
+                              }
                               onClick={() => void refreshCandidateInterview(person)}
                             >
                               {loadingTarget === `interview:${person.id}` ? (

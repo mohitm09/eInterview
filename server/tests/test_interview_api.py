@@ -153,6 +153,13 @@ def test_start_returns_intro_and_reuses_pending_question():
     )
 
     assert started["question"]["skill"] == "Introduction"
+    assert (
+        client.get(
+            f"/candidates/{candidate_assignment_id}",
+            headers=admin_auth_headers(),
+        ).json()["interview_status"]
+        == "interview_started"
+    )
     assert started["question"]["difficulty"] == 0
     assert started["question"]["deadline_at"] is None
     assert started_again["question"]["id"] == started["question"]["id"]
@@ -245,13 +252,12 @@ def test_candidate_recording_upload_rejects_files_over_10_mib(monkeypatch):
 def test_admin_refresh_removes_interview_data_and_recording(monkeypatch):
     question = start_interview()["question"]
     assert submit_answer(question["id"]).status_code == 200
-    assert (
-        client.get(
-            f"/candidates/{candidate_assignment_id}",
-            headers=admin_auth_headers(),
-        ).json()["interview_started"]
-        is True
-    )
+    candidate_detail = client.get(
+        f"/candidates/{candidate_assignment_id}",
+        headers=admin_auth_headers(),
+    ).json()
+    assert candidate_detail["interview_started"] is True
+    assert candidate_detail["interview_status"] == "interview_started"
     with Session(engine) as db:
         interview = db.scalar(
             select(models.Interview).where(
@@ -284,13 +290,12 @@ def test_admin_refresh_removes_interview_data_and_recording(monkeypatch):
 
     assert refreshed.status_code == 204
     assert deleted_recording_paths == [recording_path]
-    assert (
-        client.get(
-            f"/candidates/{candidate_assignment_id}",
-            headers=admin_auth_headers(),
-        ).json()["interview_started"]
-        is False
-    )
+    candidate_detail = client.get(
+        f"/candidates/{candidate_assignment_id}",
+        headers=admin_auth_headers(),
+    ).json()
+    assert candidate_detail["interview_started"] is False
+    assert candidate_detail["interview_status"] == "not_started"
     with Session(engine) as db:
         assert db.get(models.Interview, interview_id_value) is None
         assert (
@@ -535,6 +540,12 @@ def test_manual_finish_marks_unfinished_interview_incomplete():
 
     assert finished.status_code == 200
     assert finished.json()["final_status"] == "incomplete"
+    candidate_detail = client.get(
+        f"/candidates/{candidate_assignment_id}",
+        headers=admin_auth_headers(),
+    )
+    assert candidate_detail.status_code == 200
+    assert candidate_detail.json()["interview_status"] == "interview_completed"
     assert (
         client.get(
             f"/interviews/{interview_id}/next-question",

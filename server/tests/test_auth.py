@@ -115,6 +115,7 @@ def test_candidate_join_and_role_protection():
         json={"interview_id": "INT-100", "password": "candidate-password"},
     )
     assert response.status_code == 200
+    assert response.json()["candidate_name"] == "Test Candidate"
     token = response.json()["access_token"]
 
     me = client.get(
