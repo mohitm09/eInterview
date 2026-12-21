@@ -58,26 +58,100 @@ def test_interview_engine_starts_with_intro_then_first_skill():
     )
 
 
-def test_interview_engine_skips_remaining_levels_after_low_score():
-    engine = InterviewEngine(["Python", "SQL", "APIs", "Testing", "Communication"])
-    completed = [
-        CompletedQuestion(INTRODUCTION_SKILL, 0, 80.0),
-        CompletedQuestion("Python", 1, 39.99),
-    ]
-
-    assert engine.next_slot(completed) == ("SQL", 1)
-
-
-def test_interview_engine_finishes_after_all_skills_complete_or_skipped():
+def test_interview_engine_keeps_easy_to_difficult_order_after_low_score():
     engine = InterviewEngine(["Python", "SQL", "APIs", "Testing", "Communication"])
     completed = [CompletedQuestion(INTRODUCTION_SKILL, 0, 80.0)]
-    completed.extend(CompletedQuestion(skill, 1, 30.0) for skill in engine.skills[:-1])
+
+    for skill in engine.skills:
+        for difficulty in (1, 2, 3, 4):
+            assert engine.next_slot(completed) == (skill, difficulty)
+            completed.append(CompletedQuestion(skill, difficulty, 0.0))
+    assert engine.next_slot(completed) is None
+
+
+def test_interview_engine_finishes_after_all_skill_difficulty_slots_complete():
+    engine = InterviewEngine(["Python", "SQL", "APIs", "Testing", "Communication"])
+    completed = [CompletedQuestion(INTRODUCTION_SKILL, 0, 80.0)]
     completed.extend(
-        CompletedQuestion("Communication", difficulty, 80.0)
-        for difficulty in (1, 2, 3, 4)
+        CompletedQuestion(skill, difficulty, 80.0)
+        for skill, difficulty in engine.question_slots()
     )
 
     assert engine.next_slot(completed) is None
+
+
+def test_question_generator_uses_llm_and_retries_duplicate_questions(monkeypatch):
+    monkeypatch.setenv("LLM_MODE", "litellm")
+    monkeypatch.setenv("LITELLM_URL", "https://llm.example/v1")
+    existing_question = "How would you debug a Python production incident?"
+    responses = iter(
+        [
+            existing_question,
+            "A release introduces intermittent Python timeouts; what evidence would you gather first?",
+        ]
+    )
+    requests = []
+
+    def fake_post(url, **kwargs):
+        requests.append((url, kwargs))
+        question = next(responses)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {"message": {"content": json.dumps({"question": question})}}
+                ]
+            },
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr("agents.httpx.post", fake_post)
+    generated = QuestionGenerator().generate_question(
+        "Python",
+        1,
+        existing_texts=[existing_question],
+    )
+
+    assert generated.text == (
+        "A release introduces intermittent Python timeouts; what evidence would you gather first?"
+    )
+    assert generated.skill == "Python"
+    assert generated.difficulty == 1
+    assert len(requests) == 2
+    assert requests[0][1]["json"]["temperature"] > 0
+    assert existing_question in requests[0][1]["json"]["messages"][1]["content"]
+    assert existing_question in requests[1][1]["json"]["messages"][1]["content"]
+
+
+def test_introduction_question_is_generated_by_llm(monkeypatch):
+    monkeypatch.setenv("LLM_MODE", "litellm")
+    monkeypatch.setenv("LITELLM_URL", "https://llm.example/v1")
+    captured_request = {}
+    generated_text = (
+        "Could you introduce yourself and describe your relevant experience?"
+    )
+
+    def fake_post(url, **kwargs):
+        captured_request.update(kwargs)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {"message": {"content": json.dumps({"question": generated_text})}}
+                ]
+            },
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr("agents.httpx.post", fake_post)
+    generated = InterviewEngine().generate_for_slot(INTRODUCTION_SKILL, 0)
+
+    assert generated.text == generated_text
+    assert generated.skill == INTRODUCTION_SKILL
+    assert generated.difficulty == 0
+    prompt = captured_request["json"]["messages"][1]["content"]
+    assert "introduce themselves" in prompt
+    assert captured_request["json"]["response_format"]["json_schema"]["strict"]
 
 
 def test_interview_engine_can_generate_unique_questions_for_full_interview():

@@ -117,7 +117,7 @@ POST /candidates/{assignment_id}/resume
 multipart/form-data field: resume
 ```
 
-Resumes are limited to 10 MB. The default `LLM_MODE=mock` extracts known technical skills locally. Set `LLM_MODE=litellm`, `LITELLM_URL`, and optionally `LLM_MODEL` and `LLM_API_KEY` for structured OpenAI-compatible skill extraction.
+Resumes are limited to 10 MB. Configure `LLM_MODE=litellm` and `LITELLM_URL` to generate interview questions through the LLM and use structured LLM-based skill extraction and answer scoring. Set `LLM_MODEL` and `LLM_API_KEY` as required by your OpenAI-compatible LiteLLM endpoint. `LLM_MODE=mock` is available for local development and tests.
 Resume files are stored in a private Supabase Storage bucket. Configure
 `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_RESUME_BUCKET`, and
 `SUPABASE_RESUME_PREFIX` in

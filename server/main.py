@@ -1440,12 +1440,18 @@ def create_next_interview_question(
         db.commit()
         return None
 
-    generated = engine.generate_for_slot(
-        slot[0],
-        slot[1],
-        existing_texts=texts,
-        existing_embeddings=embeddings,
-    )
+    try:
+        generated = engine.generate_for_slot(
+            slot[0],
+            slot[1],
+            existing_texts=texts,
+            existing_embeddings=embeddings,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Interview question could not be generated: {exc}",
+        ) from exc
 
     question = Question(
         interview_id=interview.id,

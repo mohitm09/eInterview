@@ -494,24 +494,25 @@ def test_late_answer_is_rejected_and_saved_as_timeout():
         assert timed_out.text == ""
 
 
-def test_low_score_skips_skill_levels_and_finishes_after_last_skill():
+def test_low_scores_do_not_skip_skill_difficulty_levels():
     question = start_interview()["question"]
     intro_answer = submit_answer(question["id"])
     assert intro_answer.status_code == 200
 
     questions_seen = []
     for expected_skill in ["Python", "SQL", "APIs", "Testing", "Communication"]:
-        response = client.get(
-            f"/interviews/{interview_id}/next-question",
-            headers=candidate_headers,
-        )
-        question = response.json()
-        assert question["skill"] == expected_skill
-        assert question["difficulty"] == 1
-        questions_seen.append(question["id"])
-        scored = submit_answer(question["id"])
-        assert scored.status_code == 200
-        assert scored.json()["score"] < 40
+        for expected_difficulty in (1, 2, 3, 4):
+            response = client.get(
+                f"/interviews/{interview_id}/next-question",
+                headers=candidate_headers,
+            )
+            question = response.json()
+            assert question["skill"] == expected_skill
+            assert question["difficulty"] == expected_difficulty
+            questions_seen.append(question["id"])
+            scored = submit_answer(question["id"])
+            assert scored.status_code == 200
+            assert scored.json()["score"] < 40
 
     next_question = client.get(
         f"/interviews/{interview_id}/next-question",
@@ -528,7 +529,7 @@ def test_low_score_skips_skill_levels_and_finishes_after_last_skill():
         )
         assert interview.ended_at is not None
         assert interview.final_status == "completed"
-        assert len(set(questions_seen)) == 5
+        assert len(set(questions_seen)) == 20
 
 
 def test_manual_finish_marks_unfinished_interview_incomplete():

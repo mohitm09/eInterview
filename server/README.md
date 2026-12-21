@@ -85,8 +85,15 @@ refresh it to remove the questions, answers, scoring usage, and Supabase recordi
 the same interview link then becomes available again.
 Admin candidate responses report `not_started`, `interview_started`, or
 `interview_completed` independently of the resume shortlist status.
-The mock mode returns deterministic bounded scores and justifications; LiteLLM mode
-uses a strict JSON schema, low temperature, and one retry for invalid structured output.
-Scoring calls are recorded in `llm_usage` with provider-reported token counts and cost.
+In `LLM_MODE=litellm`, the introduction and skill questions are generated through
+the configured LiteLLM endpoint using structured JSON output and a nonzero
+temperature. Repeated questions are rejected and retried. Each skill always
+progresses from difficulty 1 through 4 before moving to the next skill, regardless
+of earlier answer scores. Configure `LITELLM_URL`, `LLM_MODEL`, and `LLM_API_KEY`
+as required by the endpoint. `LLM_MODE=mock` is intended for local development
+and tests; it uses fixed sample questions and deterministic bounded answer scores.
+Answer-scoring calls are recorded in `llm_usage` with provider-reported token
+counts and cost. Unavailable provider cost is stored as unknown; mock scoring and
+local deterministic embeddings do not claim billable token usage.
 Unavailable provider cost is stored as unknown; mock scoring and local deterministic
 embeddings do not claim billable token usage.

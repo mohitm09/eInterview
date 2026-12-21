@@ -892,40 +892,14 @@ function CandidateInterview({ token, interviewId, candidateName, onSignOut }) {
                     ? 'Start the timer to enable dictation.'
                     : recognizing
                       ? 'Listening… speak clearly into your microphone.'
-                      : 'Select Start speaking, then allow microphone access.'}
+                      : 'Your microphone starts automatically when the timer begins.'}
               </p>
               <div className="candidate-answer-actions">
-                {recognitionConstructor && (
-                  <button
-                    className="action-button"
-                    type="button"
-                    disabled={
-                      busy || !question.deadline_at || remainingSeconds === 0 || timerStarting
-                    }
-                    onClick={
-                      recognizing ? stopRecognition : () => startDictationForQuestion(question.id)
-                    }
-                  >
-                    {recognizing ? 'Stop speaking' : 'Start speaking'}
-                  </button>
-                )}
-                <button
-                  className="action-button danger"
-                  type="button"
-                  disabled={busy}
-                  onClick={finishInterview}
-                >
-                  Finish interview
-                </button>
                 <button
                   className="primary"
                   type="submit"
                   disabled={
-                    busy ||
-                    !question.deadline_at ||
-                    remainingSeconds === 0 ||
-                    recognizing ||
-                    !answer.trim()
+                    busy || !question.deadline_at || remainingSeconds === 0 || !answer.trim()
                   }
                 >
                   {busy ? 'Submitting…' : 'Submit answer'}

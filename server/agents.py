@@ -19,7 +19,6 @@ DEFAULT_INTERVIEW_SKILLS = [
     "Teamwork",
 ]
 INTRODUCTION_SKILL = "Introduction"
-LOW_SCORE_THRESHOLD = 40.0
 
 
 @dataclass(frozen=True)
@@ -28,6 +27,10 @@ class GeneratedQuestion:
     difficulty: int
     text: str
     embedding: list[float]
+
+
+class GeneratedQuestionContent(BaseModel):
+    question: str = Field(min_length=12, max_length=1000)
 
 
 @dataclass(frozen=True)
@@ -139,14 +142,16 @@ class ResumeProcessingWorkflow:
 
 
 class QuestionGenerator:
-    """Generate deterministic, mockable interview questions for a skill/level."""
+    """Generate interview questions from the configured LLM or local mock templates."""
 
     DIFFICULTY_LABELS = {
+        0: "introductory",
         1: "fundamental",
         2: "working",
         3: "advanced",
         4: "expert",
     }
+    MAX_GENERATION_ATTEMPTS = 3
     QUESTION_TEMPLATES = {
         1: (
             "At a {label} level, explain how you would use {skill} to solve a realistic "
@@ -207,22 +212,50 @@ class QuestionGenerator:
         existing_embeddings: Sequence[list[float]] = (),
         duplicate_threshold: float = 0.92,
     ) -> GeneratedQuestion:
-        if difficulty not in self.DIFFICULTY_LABELS:
+        is_introduction = skill == INTRODUCTION_SKILL and difficulty == 0
+        if not is_introduction and difficulty not in range(1, 5):
             raise ValueError("Difficulty must be between 1 and 4")
 
+        if os.getenv("LLM_MODE", "mock").lower() != "mock":
+            return self._generate_with_llm(
+                skill,
+                difficulty,
+                existing_texts=existing_texts,
+                existing_embeddings=existing_embeddings,
+                duplicate_threshold=duplicate_threshold,
+            )
+
+        if is_introduction:
+            candidate_text = (
+                "Please introduce yourself and briefly describe your relevant "
+                "experience for this role."
+            )
+            candidate_embedding = embed_text(candidate_text)
+            if self._is_duplicate(
+                candidate_text,
+                candidate_embedding,
+                existing_texts,
+                existing_embeddings,
+                duplicate_threshold,
+            ):
+                raise RuntimeError("Introduction question already exists")
+            return GeneratedQuestion(
+                skill=skill,
+                difficulty=difficulty,
+                text=candidate_text,
+                embedding=candidate_embedding,
+            )
+
         label = self.DIFFICULTY_LABELS[difficulty]
-        normalized_existing = {text.strip().casefold() for text in existing_texts}
         for template in self.QUESTION_TEMPLATES[difficulty]:
             candidate_text = template.format(label=label, skill=skill.strip())
             candidate_embedding = embed_text(candidate_text)
-            duplicate = any(
-                cosine_similarity(candidate_embedding, existing_embedding)
-                >= duplicate_threshold
-                for existing_embedding in existing_embeddings
-            )
-            if (
-                not duplicate
-                and candidate_text.strip().casefold() not in normalized_existing
+            if not self._is_duplicate(
+                candidate_text,
+                candidate_embedding,
+                existing_texts,
+                existing_embeddings,
+                duplicate_threshold,
             ):
                 return GeneratedQuestion(
                     skill=skill.strip(),
@@ -232,6 +265,166 @@ class QuestionGenerator:
                 )
 
         raise RuntimeError("Could not generate a unique question")
+
+    def _generate_with_llm(
+        self,
+        skill: str,
+        difficulty: int,
+        *,
+        existing_texts: Sequence[str],
+        existing_embeddings: Sequence[list[float]],
+        duplicate_threshold: float,
+    ) -> GeneratedQuestion:
+        endpoint = os.getenv("LITELLM_URL")
+        if not endpoint:
+            raise RuntimeError("LITELLM_URL is required for LLM question generation")
+
+        model = os.getenv("LLM_MODEL", "openai/gpt-4o-mini")
+        api_key = os.getenv("LLM_API_KEY")
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        label = self.DIFFICULTY_LABELS[difficulty]
+        avoided_texts = list(existing_texts)
+        avoided_embeddings = list(existing_embeddings)
+        last_error: Exception | None = None
+        for attempt in range(self.MAX_GENERATION_ATTEMPTS):
+            prompt = (
+                "Generate exactly one original interview question as JSON. "
+                "The candidate will answer it aloud in about one minute. "
+                "Make it specific to the skill and difficulty, natural to speak, "
+                "and distinct in scenario and wording from every question listed. "
+                "Do not include an answer, introduction, numbering, or extra prose.\n"
+                f"Skill: {skill}\n"
+                f"Difficulty: {difficulty} ({label})\n"
+                "Difficulty guide: 0 is a brief candidate introduction; 1 tests "
+                "foundational understanding; 2 tests practical application; 3 tests "
+                "complex analysis and trade-offs; 4 tests expert-level design and "
+                "judgment.\n"
+                + (
+                    "For difficulty 0, ask the candidate to introduce themselves "
+                    "and summarize experience relevant to the role.\n"
+                    if difficulty == 0
+                    else ""
+                )
+                + "Previously asked questions to avoid:\n"
+                + json.dumps(avoided_texts, ensure_ascii=False)
+            )
+            if attempt:
+                prompt += (
+                    "\nYour previous response was invalid or too similar. Generate "
+                    "a substantially different question."
+                )
+
+            try:
+                response = httpx.post(
+                    f"{endpoint.rstrip('/')}/chat/completions",
+                    headers=headers,
+                    json={
+                        "model": model,
+                        "messages": [
+                            {
+                                "role": "system",
+                                "content": (
+                                    "You are an experienced interviewer. Create original, "
+                                    "role-relevant interview questions and return only the "
+                                    "requested JSON object."
+                                ),
+                            },
+                            {"role": "user", "content": prompt},
+                        ],
+                        "temperature": 0.9,
+                        "max_completion_tokens": 512,
+                        "response_format": {
+                            "type": "json_schema",
+                            "json_schema": {
+                                "name": "interview_question",
+                                "strict": True,
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "question": {
+                                            "type": "string",
+                                            "minLength": 12,
+                                            "maxLength": 1000,
+                                        }
+                                    },
+                                    "required": ["question"],
+                                    "additionalProperties": False,
+                                },
+                            },
+                        },
+                    },
+                    timeout=60,
+                )
+                response.raise_for_status()
+                content = response.json()["choices"][0]["message"]["content"]
+                if not isinstance(content, str):
+                    raise TypeError("Question provider returned non-text content")
+                generated_content = GeneratedQuestionContent.model_validate_json(
+                    content
+                )
+            except (
+                httpx.HTTPError,
+                KeyError,
+                IndexError,
+                TypeError,
+                json.JSONDecodeError,
+                ValidationError,
+            ) as exc:
+                last_error = exc
+                if attempt + 1 == self.MAX_GENERATION_ATTEMPTS:
+                    raise RuntimeError(
+                        "Question generation provider returned invalid or unusable output"
+                    ) from exc
+                continue
+
+            candidate_text = generated_content.question.strip()
+            if not candidate_text:
+                last_error = ValueError("Question provider returned an empty question")
+                if attempt + 1 == self.MAX_GENERATION_ATTEMPTS:
+                    raise RuntimeError(
+                        "Question generation provider returned invalid or unusable output"
+                    ) from last_error
+                continue
+            candidate_embedding = embed_text(candidate_text)
+            if self._is_duplicate(
+                candidate_text,
+                candidate_embedding,
+                avoided_texts,
+                avoided_embeddings,
+                duplicate_threshold,
+            ):
+                avoided_texts.append(candidate_text)
+                avoided_embeddings.append(candidate_embedding)
+                continue
+            return GeneratedQuestion(
+                skill=skill.strip(),
+                difficulty=difficulty,
+                text=candidate_text,
+                embedding=candidate_embedding,
+            )
+
+        raise RuntimeError(
+            "Question generation provider repeatedly returned duplicate questions"
+        ) from last_error
+
+    @staticmethod
+    def _is_duplicate(
+        text: str,
+        embedding: list[float],
+        existing_texts: Sequence[str],
+        existing_embeddings: Sequence[list[float]],
+        duplicate_threshold: float,
+    ) -> bool:
+        normalized_text = text.strip().casefold()
+        if normalized_text in {item.strip().casefold() for item in existing_texts}:
+            return True
+        return any(
+            cosine_similarity(embedding, existing_embedding) >= duplicate_threshold
+            for existing_embedding in existing_embeddings
+        )
 
 
 class QuestionGeneratorAgent(QuestionGenerator):
@@ -278,20 +471,15 @@ class InterviewEngine:
         self,
         completed_questions: Sequence[CompletedQuestion],
     ) -> tuple[str, int] | None:
-        completed = {
-            (question.skill, question.difficulty): question.score
-            for question in completed_questions
+        completed_slots = {
+            (question.skill, question.difficulty) for question in completed_questions
         }
-        if (INTRODUCTION_SKILL, 0) not in completed:
+        if (INTRODUCTION_SKILL, 0) not in completed_slots:
             return INTRODUCTION_SKILL, 0
 
-        for skill in self.skills:
-            for difficulty in (1, 2, 3, 4):
-                score = completed.get((skill, difficulty))
-                if score is None:
-                    return skill, difficulty
-                if score < LOW_SCORE_THRESHOLD:
-                    break
+        for skill, difficulty in self.question_slots():
+            if (skill, difficulty) not in completed_slots:
+                return skill, difficulty
         return None
 
     def generate_for_slot(
@@ -303,17 +491,12 @@ class InterviewEngine:
         existing_embeddings: Sequence[list[float]] = (),
     ) -> GeneratedQuestion:
         if skill == INTRODUCTION_SKILL and difficulty == 0:
-            text = (
-                "Please introduce yourself and briefly describe your relevant "
-                "experience for this role."
-            )
-            if text.casefold() in {item.strip().casefold() for item in existing_texts}:
-                raise RuntimeError("Introduction question already exists")
-            return GeneratedQuestion(
-                skill=skill,
-                difficulty=difficulty,
-                text=text,
-                embedding=embed_text(text),
+            return self.question_generator.generate_question(
+                skill,
+                difficulty,
+                existing_texts=existing_texts,
+                existing_embeddings=existing_embeddings,
+                duplicate_threshold=self.duplicate_threshold,
             )
 
         return self.question_generator.generate_question(
