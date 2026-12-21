@@ -1,9 +1,43 @@
 from dataclasses import dataclass
 from collections.abc import Sequence
+import json
+import os
+
+import httpx
+from pydantic import BaseModel, Field, ValidationError
 
 from models import SubEvent
 from resume import ExtractedSkills, extract_skills
-from scoring import embed_text, embedding_match_score
+from scoring import cosine_similarity, embed_text, embedding_match_score
+
+
+DEFAULT_INTERVIEW_SKILLS = [
+    "Core role knowledge",
+    "Problem solving",
+    "Technical fundamentals",
+    "Communication",
+    "Teamwork",
+]
+INTRODUCTION_SKILL = "Introduction"
+
+
+@dataclass(frozen=True)
+class GeneratedQuestion:
+    skill: str
+    difficulty: int
+    text: str
+    embedding: list[float]
+
+
+class GeneratedQuestionContent(BaseModel):
+    question: str = Field(min_length=12, max_length=1000)
+
+
+@dataclass(frozen=True)
+class CompletedQuestion:
+    skill: str
+    difficulty: int
+    score: float
 
 
 @dataclass(frozen=True)
@@ -105,3 +139,542 @@ class ResumeProcessingWorkflow:
             resume_embedding=resume_embedding,
             role_assignment=role_assignment,
         )
+
+
+class QuestionGenerator:
+    """Generate interview questions from the configured LLM or local mock templates."""
+
+    DIFFICULTY_LABELS = {
+        0: "introductory",
+        1: "fundamental",
+        2: "working",
+        3: "advanced",
+        4: "expert",
+    }
+    MAX_GENERATION_ATTEMPTS = 3
+    QUESTION_TEMPLATES = {
+        1: (
+            "At a {label} level, explain how you would use {skill} to solve a realistic "
+            "problem. Identify assumptions, describe your process, and verify the outcome.",
+            "Imagine an incident occurs while working with {skill}. What would you inspect "
+            "first, and how would you test each hypothesis before changing the system?",
+            "Your team must choose how to apply {skill} under an unfamiliar constraint. "
+            "Compare viable approaches and explain the evidence behind your recommendation.",
+            "A colleague asks you to review their use of {skill}. What concrete risks would "
+            "you look for, and how would you suggest improving the approach?",
+            "You receive a task involving {skill} with unclear requirements. How would you "
+            "clarify scope, plan a safe first step, and evaluate success?",
+        ),
+        2: (
+            "At a {label} level, describe how you would integrate {skill} into an existing "
+            "service. Cover rollout steps, compatibility concerns, and verification.",
+            "A feature using {skill} is behind schedule. How would you divide the work, "
+            "manage dependencies, and deliver a reliable first version?",
+            "An intermittent production issue involves {skill}. Explain how you would gather "
+            "evidence, isolate the cause, and confirm the fix.",
+            "You need to migrate a team workflow to {skill}. Which risks would you prioritize "
+            "and how would you measure adoption and reliability?",
+            "Review a proposed change involving {skill}. What tests and operational checks "
+            "would you require before approving deployment?",
+        ),
+        3: (
+            "At an {label} level, evaluate two architectures that use {skill} at scale. "
+            "Compare their failure modes, bottlenecks, and operating costs.",
+            "A system using {skill} misses its latency target under peak load. How would you "
+            "profile it and decide which trade-offs to make?",
+            "Design a gradual migration involving {skill} with no planned downtime. Explain "
+            "the compatibility strategy and rollback signals.",
+            "Your team sees recurring incidents around {skill}. How would you distinguish "
+            "systemic causes from symptoms and prevent regressions?",
+            "Assess whether a proposed {skill} design will remain maintainable as traffic "
+            "and team size grow. What evidence would change your recommendation?",
+        ),
+        4: (
+            "At an {label} level, design a resilient platform capability centered on {skill}. "
+            "Explain its boundaries, recovery strategy, and success measures.",
+            "A critical service using {skill} must meet strict availability and cost goals. "
+            "Describe the architecture and the compromises you would accept.",
+            "Plan a multi-stage transformation of a legacy system around {skill}. How would "
+            "you govern risk, ownership, and measurable outcomes?",
+            "A major failure exposes weaknesses in a system built with {skill}. Describe "
+            "your response, long-term redesign, and prevention strategy.",
+            "Set technical direction for several teams adopting {skill}. How would you define "
+            "standards while allowing teams to adapt to their constraints?",
+        ),
+    }
+
+    def generate_question(
+        self,
+        skill: str,
+        difficulty: int,
+        *,
+        existing_texts: Sequence[str] = (),
+        existing_embeddings: Sequence[list[float]] = (),
+        duplicate_threshold: float = 0.92,
+    ) -> GeneratedQuestion:
+        is_introduction = skill == INTRODUCTION_SKILL and difficulty == 0
+        if not is_introduction and difficulty not in range(1, 5):
+            raise ValueError("Difficulty must be between 1 and 4")
+
+        if os.getenv("LLM_MODE", "mock").lower() != "mock":
+            return self._generate_with_llm(
+                skill,
+                difficulty,
+                existing_texts=existing_texts,
+                existing_embeddings=existing_embeddings,
+                duplicate_threshold=duplicate_threshold,
+            )
+
+        if is_introduction:
+            candidate_text = (
+                "Please introduce yourself and briefly describe your relevant "
+                "experience for this role."
+            )
+            candidate_embedding = embed_text(candidate_text)
+            if self._is_duplicate(
+                candidate_text,
+                candidate_embedding,
+                existing_texts,
+                existing_embeddings,
+                duplicate_threshold,
+            ):
+                raise RuntimeError("Introduction question already exists")
+            return GeneratedQuestion(
+                skill=skill,
+                difficulty=difficulty,
+                text=candidate_text,
+                embedding=candidate_embedding,
+            )
+
+        label = self.DIFFICULTY_LABELS[difficulty]
+        for template in self.QUESTION_TEMPLATES[difficulty]:
+            candidate_text = template.format(label=label, skill=skill.strip())
+            candidate_embedding = embed_text(candidate_text)
+            if not self._is_duplicate(
+                candidate_text,
+                candidate_embedding,
+                existing_texts,
+                existing_embeddings,
+                duplicate_threshold,
+            ):
+                return GeneratedQuestion(
+                    skill=skill.strip(),
+                    difficulty=difficulty,
+                    text=candidate_text.strip(),
+                    embedding=candidate_embedding,
+                )
+
+        raise RuntimeError("Could not generate a unique question")
+
+    def _generate_with_llm(
+        self,
+        skill: str,
+        difficulty: int,
+        *,
+        existing_texts: Sequence[str],
+        existing_embeddings: Sequence[list[float]],
+        duplicate_threshold: float,
+    ) -> GeneratedQuestion:
+        endpoint = os.getenv("LITELLM_URL")
+        if not endpoint:
+            raise RuntimeError("LITELLM_URL is required for LLM question generation")
+
+        model = os.getenv("LLM_MODEL", "openai/gpt-4o-mini")
+        api_key = os.getenv("LLM_API_KEY")
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        label = self.DIFFICULTY_LABELS[difficulty]
+        avoided_texts = list(existing_texts)
+        avoided_embeddings = list(existing_embeddings)
+        last_error: Exception | None = None
+        for attempt in range(self.MAX_GENERATION_ATTEMPTS):
+            prompt = (
+                "Generate exactly one original interview question as JSON. "
+                "The candidate will answer it aloud in about one minute. "
+                "Make it specific to the skill and difficulty, natural to speak, "
+                "and distinct in scenario and wording from every question listed. "
+                "Do not include an answer, introduction, numbering, or extra prose.\n"
+                f"Skill: {skill}\n"
+                f"Difficulty: {difficulty} ({label})\n"
+                "Difficulty guide: 0 is a brief candidate introduction; 1 tests "
+                "foundational understanding; 2 tests practical application; 3 tests "
+                "complex analysis and trade-offs; 4 tests expert-level design and "
+                "judgment.\n"
+                + (
+                    "For difficulty 0, ask the candidate to introduce themselves "
+                    "and summarize experience relevant to the role.\n"
+                    if difficulty == 0
+                    else ""
+                )
+                + "Previously asked questions to avoid:\n"
+                + json.dumps(avoided_texts, ensure_ascii=False)
+            )
+            if attempt:
+                prompt += (
+                    "\nYour previous response was invalid or too similar. Generate "
+                    "a substantially different question."
+                )
+
+            try:
+                response = httpx.post(
+                    f"{endpoint.rstrip('/')}/chat/completions",
+                    headers=headers,
+                    json={
+                        "model": model,
+                        "messages": [
+                            {
+                                "role": "system",
+                                "content": (
+                                    "You are an experienced interviewer. Create original, "
+                                    "role-relevant interview questions and return only the "
+                                    "requested JSON object."
+                                ),
+                            },
+                            {"role": "user", "content": prompt},
+                        ],
+                        "temperature": 0.9,
+                        "max_completion_tokens": 512,
+                        "response_format": {
+                            "type": "json_schema",
+                            "json_schema": {
+                                "name": "interview_question",
+                                "strict": True,
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "question": {
+                                            "type": "string",
+                                            "minLength": 12,
+                                            "maxLength": 1000,
+                                        }
+                                    },
+                                    "required": ["question"],
+                                    "additionalProperties": False,
+                                },
+                            },
+                        },
+                    },
+                    timeout=60,
+                )
+                response.raise_for_status()
+                content = response.json()["choices"][0]["message"]["content"]
+                if not isinstance(content, str):
+                    raise TypeError("Question provider returned non-text content")
+                generated_content = GeneratedQuestionContent.model_validate_json(
+                    content
+                )
+            except (
+                httpx.HTTPError,
+                KeyError,
+                IndexError,
+                TypeError,
+                json.JSONDecodeError,
+                ValidationError,
+            ) as exc:
+                last_error = exc
+                if attempt + 1 == self.MAX_GENERATION_ATTEMPTS:
+                    raise RuntimeError(
+                        "Question generation provider returned invalid or unusable output"
+                    ) from exc
+                continue
+
+            candidate_text = generated_content.question.strip()
+            if not candidate_text:
+                last_error = ValueError("Question provider returned an empty question")
+                if attempt + 1 == self.MAX_GENERATION_ATTEMPTS:
+                    raise RuntimeError(
+                        "Question generation provider returned invalid or unusable output"
+                    ) from last_error
+                continue
+            candidate_embedding = embed_text(candidate_text)
+            if self._is_duplicate(
+                candidate_text,
+                candidate_embedding,
+                avoided_texts,
+                avoided_embeddings,
+                duplicate_threshold,
+            ):
+                avoided_texts.append(candidate_text)
+                avoided_embeddings.append(candidate_embedding)
+                continue
+            return GeneratedQuestion(
+                skill=skill.strip(),
+                difficulty=difficulty,
+                text=candidate_text,
+                embedding=candidate_embedding,
+            )
+
+        raise RuntimeError(
+            "Question generation provider repeatedly returned duplicate questions"
+        ) from last_error
+
+    @staticmethod
+    def _is_duplicate(
+        text: str,
+        embedding: list[float],
+        existing_texts: Sequence[str],
+        existing_embeddings: Sequence[list[float]],
+        duplicate_threshold: float,
+    ) -> bool:
+        normalized_text = text.strip().casefold()
+        if normalized_text in {item.strip().casefold() for item in existing_texts}:
+            return True
+        return any(
+            cosine_similarity(embedding, existing_embedding) >= duplicate_threshold
+            for existing_embedding in existing_embeddings
+        )
+
+
+class QuestionGeneratorAgent(QuestionGenerator):
+    """Backward-compatible descriptive name for the question generator."""
+
+
+@dataclass(frozen=True)
+class InterviewPlan:
+    skills: list[str]
+    difficulty_levels: tuple[int, int, int, int] = (1, 2, 3, 4)
+
+
+class InterviewEngine:
+    """Interview progression with no web/API or database dependencies."""
+
+    def __init__(
+        self,
+        skills: Sequence[str] | None = None,
+        *,
+        question_generator: QuestionGenerator | None = None,
+        duplicate_threshold: float = 0.92,
+    ) -> None:
+        clean_skills = list(
+            dict.fromkeys(skill.strip() for skill in (skills or []) if skill.strip())
+        )
+        if not clean_skills:
+            clean_skills = list(DEFAULT_INTERVIEW_SKILLS)
+        self.skills = clean_skills[:5]
+        if len(self.skills) < 5:
+            for skill in DEFAULT_INTERVIEW_SKILLS:
+                if skill not in self.skills:
+                    self.skills.append(skill)
+                if len(self.skills) == 5:
+                    break
+        self.question_generator = question_generator or QuestionGenerator()
+        self.duplicate_threshold = duplicate_threshold
+
+    def question_slots(self) -> list[tuple[str, int]]:
+        return [
+            (skill, difficulty) for skill in self.skills for difficulty in (1, 2, 3, 4)
+        ]
+
+    def next_slot(
+        self,
+        completed_questions: Sequence[CompletedQuestion],
+    ) -> tuple[str, int] | None:
+        completed_slots = {
+            (question.skill, question.difficulty) for question in completed_questions
+        }
+        if (INTRODUCTION_SKILL, 0) not in completed_slots:
+            return INTRODUCTION_SKILL, 0
+
+        for skill, difficulty in self.question_slots():
+            if (skill, difficulty) not in completed_slots:
+                return skill, difficulty
+        return None
+
+    def generate_for_slot(
+        self,
+        skill: str,
+        difficulty: int,
+        *,
+        existing_texts: Sequence[str] = (),
+        existing_embeddings: Sequence[list[float]] = (),
+    ) -> GeneratedQuestion:
+        if skill == INTRODUCTION_SKILL and difficulty == 0:
+            return self.question_generator.generate_question(
+                skill,
+                difficulty,
+                existing_texts=existing_texts,
+                existing_embeddings=existing_embeddings,
+                duplicate_threshold=self.duplicate_threshold,
+            )
+
+        return self.question_generator.generate_question(
+            skill,
+            difficulty,
+            existing_texts=existing_texts,
+            existing_embeddings=existing_embeddings,
+            duplicate_threshold=self.duplicate_threshold,
+        )
+
+    def generate_next(
+        self,
+        question_count: int,
+        *,
+        existing_texts: Sequence[str] = (),
+        existing_embeddings: Sequence[list[float]] = (),
+    ) -> GeneratedQuestion | None:
+        slots = self.question_slots()
+        if question_count >= len(slots):
+            return None
+        skill, difficulty = slots[question_count]
+        return self.question_generator.generate_question(
+            skill,
+            difficulty,
+            existing_texts=existing_texts,
+            existing_embeddings=existing_embeddings,
+            duplicate_threshold=self.duplicate_threshold,
+        )
+
+
+class AnswerScore(BaseModel):
+    score: float = Field(ge=0.0, le=100.0)
+    justification: str = Field(min_length=1)
+
+
+def mock_score_answer(answer: str, difficulty: int = 1) -> AnswerScore:
+    text = answer.strip()
+    if not text:
+        return AnswerScore(
+            score=0.0,
+            justification="No answer was provided.",
+        )
+
+    word_count = len(text.split())
+    quality_signals = sum(
+        marker in text.casefold()
+        for marker in ("example", "because", "trade-off", "tradeoff", "test", "result")
+    )
+    score = min(100.0, 20.0 + (word_count * 2.0) + (quality_signals * 8.0))
+    score -= max(0, difficulty - 1) * 5.0
+    score = max(0.0, min(100.0, round(score, 2)))
+
+    if score >= 80:
+        justification = "The response is detailed and explains reasoning or outcomes."
+    elif score >= 50:
+        justification = (
+            "The response is relevant but could be more specific or better supported."
+        )
+    else:
+        justification = (
+            "The response is brief and does not sufficiently address the question."
+        )
+    return AnswerScore(score=score, justification=justification)
+
+
+@dataclass(frozen=True)
+class AnswerScoringResult:
+    score: AnswerScore
+    input_tokens: int
+    output_tokens: int
+    cost: float | None
+
+
+class AnswerScoringAgent:
+    def run(
+        self,
+        question: str,
+        answer: str,
+        *,
+        skill: str,
+        difficulty: int,
+    ) -> AnswerScoringResult:
+        mode = os.getenv("LLM_MODE", "mock").lower()
+        if mode == "mock":
+            return AnswerScoringResult(
+                score=mock_score_answer(answer, difficulty),
+                input_tokens=0,
+                output_tokens=0,
+                cost=0.0,
+            )
+
+        endpoint = os.getenv("LITELLM_URL")
+        model = os.getenv("LLM_MODEL", "openai/gpt-4o-mini")
+        api_key = os.getenv("LLM_API_KEY")
+        if not endpoint:
+            raise RuntimeError("LITELLM_URL is required when LLM_MODE is not mock")
+
+        prompt = (
+            "Score the candidate's answer from 0 to 100 using this rubric:\n"
+            "- 0-39: incorrect or missing\n"
+            "- 40-69: partially correct, relevant, limited detail\n"
+            "- 70-84: correct and reasonably detailed\n"
+            "- 85-100: excellent, specific, and well justified\n"
+            f"Skill: {skill}\nDifficulty: {difficulty}/4\n"
+            f"Question: {question}\n"
+            f"Candidate answer: {answer}"
+        )
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        last_error: Exception | None = None
+        for attempt in range(2):
+            try:
+                response = httpx.post(
+                    f"{endpoint.rstrip('/')}/chat/completions",
+                    headers=headers,
+                    json={
+                        "model": model,
+                        "messages": [
+                            {
+                                "role": "system",
+                                "content": (
+                                    "Act as an interview answer evaluator. Return only "
+                                    "the required JSON response."
+                                ),
+                            },
+                            {"role": "user", "content": prompt},
+                        ],
+                        "temperature": 0,
+                        "reasoning_effort": "low",
+                        "max_completion_tokens": 1024,
+                        "response_format": {
+                            "type": "json_schema",
+                            "json_schema": {
+                                "name": "answer_score",
+                                "strict": True,
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "score": {
+                                            "type": "number",
+                                            "minimum": 0,
+                                            "maximum": 100,
+                                        },
+                                        "justification": {"type": "string"},
+                                    },
+                                    "required": ["score", "justification"],
+                                    "additionalProperties": False,
+                                },
+                            },
+                        },
+                    },
+                    timeout=60,
+                )
+                response.raise_for_status()
+                data = response.json()
+                content = data["choices"][0]["message"]["content"]
+                score = AnswerScore.model_validate_json(content)
+                usage = data.get("usage") or {}
+                reported_cost = usage.get("cost")
+                return AnswerScoringResult(
+                    score=score,
+                    input_tokens=int(usage.get("prompt_tokens", 0)),
+                    output_tokens=int(usage.get("completion_tokens", 0)),
+                    cost=float(reported_cost) if reported_cost is not None else None,
+                )
+            except (
+                httpx.HTTPError,
+                KeyError,
+                json.JSONDecodeError,
+                ValidationError,
+            ) as exc:
+                last_error = exc
+                if attempt == 0:
+                    continue
+                raise RuntimeError(
+                    "Answer scoring provider returned invalid or unusable output"
+                ) from last_error
+
+        raise RuntimeError("Answer scoring failed") from last_error

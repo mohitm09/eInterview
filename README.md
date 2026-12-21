@@ -117,7 +117,15 @@ POST /candidates/{assignment_id}/resume
 multipart/form-data field: resume
 ```
 
-Resumes are limited to 10 MB. The default `LLM_MODE=mock` extracts known technical skills locally. Set `LLM_MODE=litellm`, `LITELLM_URL`, and optionally `LLM_MODEL` and `LLM_API_KEY` for structured OpenAI-compatible skill extraction.
+Resumes are limited to 10 MB. Configure `LLM_MODE=litellm` and `LITELLM_URL` to generate interview questions through the LLM and use structured LLM-based skill extraction and answer scoring. Set `LLM_MODEL` and `LLM_API_KEY` as required by your OpenAI-compatible LiteLLM endpoint. `LLM_MODE=mock` is available for local development and tests.
+Resume files are stored in a private Supabase Storage bucket. Configure
+`SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_RESUME_BUCKET`, and
+`SUPABASE_RESUME_PREFIX` in
+`.env`. Download links are generated as short-lived signed URLs through
+`GET /candidates/{assignment_id}/resume/download`.
+Interview recordings use the same private bucket and the `recordings` folder by
+default; set `SUPABASE_RECORDING_PREFIX` to change it. Candidates must consent to
+recording, and uploads are limited to 10 MiB.
 
 ## Resume scoring
 
@@ -140,4 +148,4 @@ Resumes are limited to 10 MB. The default `LLM_MODE=mock` extracts known technic
 - GitHub Actions checks for linting, formatting, type checking, backend tests, coverage, and frontend build
 - Admin React shell for event setup, sub-events, candidate creation, and resume uploads
 
-Admin authentication, event and candidate management, resume processing, and resume scoring are implemented. The interview engine and reports remain planned.
+Admin authentication, event and candidate management, resume processing and scoring, the interview state machine with answer scoring, and the candidate join/rules/timed interview UI are implemented. Shortlisted candidate rows display password-protected links until the interview starts, provide admin-only recording playback, and allow admins to refresh an interview. Reports remain planned.

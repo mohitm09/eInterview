@@ -141,6 +141,22 @@ class Interview(Base):
     final_status: Mapped[str | None] = mapped_column(String(50))
 
 
+class InterviewRecording(Base):
+    __tablename__ = "interview_recordings"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    interview_id: Mapped[int] = mapped_column(
+        ForeignKey("interviews.id", ondelete="CASCADE"),
+        unique=True,
+    )
+    storage_path: Mapped[str] = mapped_column(String(500))
+    content_type: Mapped[str] = mapped_column(String(100))
+    file_size: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
 class Question(Base):
     __tablename__ = "questions"
 
@@ -152,6 +168,7 @@ class Question(Base):
     difficulty: Mapped[int] = mapped_column(Integer)
     text: Mapped[str] = mapped_column(Text)
     embedding: Mapped[list[float] | None] = mapped_column(Vector(384))
+    asked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class Answer(Base):
@@ -180,4 +197,4 @@ class LLMUsage(Base):
     embedding_tokens: Mapped[int] = mapped_column(
         Integer, default=0, server_default="0"
     )
-    cost: Mapped[float] = mapped_column(Float, default=0, server_default="0")
+    cost: Mapped[float | None] = mapped_column(Float)
