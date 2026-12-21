@@ -148,4 +148,4 @@ recording, and uploads are limited to 10 MiB.
 - GitHub Actions checks for linting, formatting, type checking, backend tests, coverage, and frontend build
 - Admin React shell for event setup, sub-events, candidate creation, and resume uploads
 
-Admin authentication, event and candidate management, resume processing and scoring, the interview state machine with answer scoring, and the candidate join/rules/timed interview UI are implemented. Shortlisted candidate rows display shareable password-protected interview links and admin-only recording playback. Reports remain planned.
+Admin authentication, event and candidate management, resume processing and scoring, the interview state machine with answer scoring, and the candidate join/rules/timed interview UI are implemented. Shortlisted candidate rows display password-protected links until the interview starts, provide admin-only recording playback, and allow admins to refresh an interview. Reports remain planned.

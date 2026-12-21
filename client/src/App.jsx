@@ -78,6 +78,7 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
   const timerStartedQuestionId = useRef(null)
   const recognitionRef = useRef(null)
   const answerTextRef = useRef('')
+  const activeQuestionIdRef = useRef(null)
   const mediaRecorderRef = useRef(null)
   const recordingStreamsRef = useRef([])
   const recordingDrawIntervalRef = useRef(null)
@@ -306,6 +307,7 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
   }
 
   const showQuestion = useCallback((nextQuestion, completedStatus = 'completed') => {
+    activeQuestionIdRef.current = nextQuestion?.id ?? null
     setAnswer('')
     answerTextRef.current = ''
     setInterimTranscript('')
@@ -377,6 +379,60 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
     setInterimTranscript('')
   }, [])
 
+  const startDictationForQuestion = useCallback(
+    (questionId) => {
+      if (
+        !recognitionConstructor ||
+        activeQuestionIdRef.current !== questionId ||
+        recognitionRef.current
+      ) {
+        return
+      }
+
+      const recognition = new recognitionConstructor()
+      recognition.lang = 'en-US'
+      recognition.continuous = true
+      recognition.interimResults = true
+      recognition.onresult = (event) => {
+        if (activeQuestionIdRef.current !== questionId) return
+        let finalTranscript = ''
+        let interim = ''
+        for (let index = event.resultIndex; index < event.results.length; index += 1) {
+          const result = event.results[index]
+          if (result.isFinal) finalTranscript += result[0].transcript
+          else interim += result[0].transcript
+        }
+        if (finalTranscript) {
+          answerTextRef.current = `${answerTextRef.current}${finalTranscript}`
+          setAnswer(answerTextRef.current)
+        }
+        setInterimTranscript(interim)
+      }
+      recognition.onerror = (event) => {
+        if (activeQuestionIdRef.current !== questionId) return
+        setRecognizing(false)
+        setInterimTranscript('')
+        setError(`Speech recognition error: ${event.error}`)
+      }
+      recognition.onend = () => {
+        if (recognitionRef.current !== recognition) return
+        recognitionRef.current = null
+        setRecognizing(false)
+        setInterimTranscript('')
+      }
+      recognitionRef.current = recognition
+      try {
+        recognition.start()
+        setRecognizing(true)
+        setError('')
+      } catch (recognitionError) {
+        recognitionRef.current = null
+        setError(recognitionError.message || 'Speech recognition could not be started.')
+      }
+    },
+    [recognitionConstructor],
+  )
+
   const startQuestionTimer = useCallback(
     async (questionId) => {
       if (timerStartingId.current === questionId) return
@@ -389,6 +445,9 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
           { method: 'POST' },
         )
         timerStartedQuestionId.current = questionId
+        if (activeQuestionIdRef.current === questionId) {
+          startDictationForQuestion(questionId)
+        }
         setQuestion((current) =>
           current?.id === questionId ? { ...current, deadline_at: timer.deadline_at } : current,
         )
@@ -402,7 +461,7 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
         setTimerStarting(false)
       }
     },
-    [interviewId, request],
+    [interviewId, request, startDictationForQuestion],
   )
 
   const questionId = question?.id
@@ -550,47 +609,6 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
     }
   }
 
-  function startDictation() {
-    if (!recognitionConstructor || !question?.deadline_at || busy) return
-    const recognition = new recognitionConstructor()
-    recognition.lang = 'en-US'
-    recognition.continuous = true
-    recognition.interimResults = true
-    recognition.onresult = (event) => {
-      let finalTranscript = ''
-      let interim = ''
-      for (let index = event.resultIndex; index < event.results.length; index += 1) {
-        const result = event.results[index]
-        if (result.isFinal) finalTranscript += result[0].transcript
-        else interim += result[0].transcript
-      }
-      if (finalTranscript) {
-        answerTextRef.current = `${answerTextRef.current}${finalTranscript}`
-        setAnswer(answerTextRef.current)
-      }
-      setInterimTranscript(interim)
-    }
-    recognition.onerror = (event) => {
-      setRecognizing(false)
-      setInterimTranscript('')
-      setError(`Speech recognition error: ${event.error}`)
-    }
-    recognition.onend = () => {
-      setRecognizing(false)
-      setInterimTranscript('')
-      if (recognitionRef.current === recognition) recognitionRef.current = null
-    }
-    recognitionRef.current = recognition
-    try {
-      recognition.start()
-      setRecognizing(true)
-      setError('')
-    } catch (recognitionError) {
-      recognitionRef.current = null
-      setError(recognitionError.message || 'Speech recognition could not be started.')
-    }
-  }
-
   useEffect(
     () => () => {
       recognitionRef.current?.abort()
@@ -639,7 +657,10 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
             <li>
               When time expires, your answer is recorded as unanswered and the interview advances.
             </li>
-            <li>Listen to each question, then dictate your answer using your microphone.</li>
+            <li>
+              After each question is read aloud, the timer starts and speech recognition begins
+              automatically.
+            </li>
             <li>Speech recognition requires a supported browser and microphone permission.</li>
             <li>
               Video and audio are recorded at low quality and stored securely; recordings are capped
@@ -774,7 +795,9 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
                     disabled={
                       busy || !question.deadline_at || remainingSeconds === 0 || timerStarting
                     }
-                    onClick={recognizing ? stopRecognition : startDictation}
+                    onClick={
+                      recognizing ? stopRecognition : () => startDictationForQuestion(question.id)
+                    }
                   >
                     {recognizing ? 'Stop speaking' : 'Start speaking'}
                   </button>
@@ -1401,6 +1424,30 @@ function App() {
     }
   }
 
+  async function refreshCandidateInterview(person) {
+    const confirmed = window.confirm(
+      `Refresh ${person.name}'s interview? This permanently deletes all interview questions, answers, and the recording.`,
+    )
+    if (!confirmed) return
+
+    setToast(null)
+    setLoadingTask('Refreshing interview')
+    setLoadingTarget(`interview:${person.id}`)
+    try {
+      await api(`/candidates/${person.id}/interview/refresh`, {
+        method: 'POST',
+        headers,
+      })
+      showToast('success', 'Interview refreshed. The candidate can use the same link again.')
+      if (selectedEventId) await loadEventDetails(selectedEventId)
+    } catch (requestError) {
+      showToast('error', requestError.message)
+    } finally {
+      setLoadingTask('')
+      setLoadingTarget('')
+    }
+  }
+
   if (candidateToken && candidateInterviewId) {
     return (
       <CandidateInterview
@@ -1895,7 +1942,7 @@ function App() {
                           </label>
                         </td>
                         <td>
-                          {person.status === 'shortlisted' ? (
+                          {person.status === 'shortlisted' && !person.interview_started ? (
                             <div className="interview-link-actions">
                               <a
                                 href={`/?interview_id=${encodeURIComponent(person.interview_id)}`}
@@ -1912,12 +1959,29 @@ function App() {
                                 Copy link
                               </button>
                             </div>
+                          ) : person.interview_started ? (
+                            <span className="muted">Interview started · link disabled</span>
                           ) : (
                             <span className="muted">Available after shortlisting</span>
                           )}
                         </td>
                         <td>
                           <div className="item-actions">
+                            <button
+                              className="action-button"
+                              type="button"
+                              disabled={pendingRequests > 0 || !person.interview_started}
+                              onClick={() => void refreshCandidateInterview(person)}
+                            >
+                              {loadingTarget === `interview:${person.id}` ? (
+                                <span className="button-loader">
+                                  <span className="loading-spinner" />
+                                  Refreshing…
+                                </span>
+                              ) : (
+                                'Refresh interview'
+                              )}
+                            </button>
                             <button
                               className="action-button"
                               type="button"

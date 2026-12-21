@@ -6,7 +6,7 @@ from fastapi import Depends, FastAPI, File, HTTPException, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 import httpx
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 
 from auth import (
@@ -249,6 +249,7 @@ class CandidateResponse(BaseModel):
     resume_score: float | None = None
     status: str
     recording_available: bool = False
+    interview_started: bool = False
 
 
 class CandidateDirectoryResponse(BaseModel):
@@ -403,13 +404,18 @@ def candidate_assignment_response(
     candidate: Candidate,
     db: Session,
 ) -> CandidateResponse:
+    interview = db.scalar(
+        select(Interview).where(Interview.candidate_assignment_id == assignment.id)
+    )
     recording_available = (
         db.scalar(
-            select(InterviewRecording.id)
-            .join(Interview, Interview.id == InterviewRecording.interview_id)
-            .where(Interview.candidate_assignment_id == assignment.id)
+            select(InterviewRecording.id).where(
+                InterviewRecording.interview_id == interview.id
+            )
         )
         is not None
+        if interview is not None
+        else False
     )
     return CandidateResponse(
         id=assignment.id,
@@ -426,6 +432,7 @@ def candidate_assignment_response(
         resume_score=assignment.resume_score,
         status=assignment.status,
         recording_available=recording_available,
+        interview_started=interview is not None and interview.started_at is not None,
     )
 
 
@@ -974,22 +981,35 @@ def delete_candidate(
         if interview is not None
         else None
     )
-    if resume_path is not None:
+    storage_cleanup_failures = []
+    storage_objects = [
+        ("resume", resume_path, delete_resume),
+        (
+            "interview recording",
+            recording.storage_path if recording is not None else None,
+            delete_interview_recording,
+        ),
+    ]
+    for label, storage_path, delete_object in storage_objects:
+        if storage_path is None:
+            continue
         try:
-            delete_resume(resume_path)
+            delete_object(storage_path)
         except (httpx.HTTPError, RuntimeError) as exc:
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="Assignment was retained, but its resume file could not be removed",
-            ) from exc
-    if recording is not None:
-        try:
-            delete_interview_recording(recording.storage_path)
-        except (httpx.HTTPError, RuntimeError) as exc:
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="Assignment was retained, but its interview recording could not be removed",
-            ) from exc
+            reason = (
+                f"Supabase returned HTTP {exc.response.status_code}"
+                if isinstance(exc, httpx.HTTPStatusError)
+                else str(exc)
+            )
+            storage_cleanup_failures.append(f"{label} ({reason})")
+    if storage_cleanup_failures:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=(
+                "Assignment was retained, but storage cleanup failed for: "
+                + ", ".join(storage_cleanup_failures)
+            ),
+        )
     db.delete(assignment)
     db.commit()
 
@@ -1166,6 +1186,55 @@ def download_candidate_interview_recording(
         file_size=recording.file_size,
         content_type=recording.content_type,
     )
+
+
+@app.post(
+    "/candidates/{assignment_id}/interview/refresh",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+def refresh_candidate_interview(
+    assignment_id: int,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_admin),
+):
+    admin = get_admin(db, principal)
+    assignment = get_org_candidate_assignment(db, assignment_id, admin)
+    interview = db.scalar(
+        select(Interview).where(Interview.candidate_assignment_id == assignment.id)
+    )
+    if interview is None:
+        return None
+
+    recording = db.scalar(
+        select(InterviewRecording).where(
+            InterviewRecording.interview_id == interview.id
+        )
+    )
+    if recording is not None:
+        try:
+            delete_interview_recording(recording.storage_path)
+        except (httpx.HTTPError, RuntimeError) as exc:
+            reason = (
+                f"Supabase returned HTTP {exc.response.status_code}"
+                if isinstance(exc, httpx.HTTPStatusError)
+                else str(exc)
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Interview was retained, but its recording could not be removed: {reason}",
+            ) from exc
+
+    question_ids = db.scalars(
+        select(Question.id).where(Question.interview_id == interview.id)
+    ).all()
+    if question_ids:
+        db.execute(delete(Answer).where(Answer.question_id.in_(question_ids)))
+    db.execute(delete(Question).where(Question.interview_id == interview.id))
+    db.execute(delete(LLMUsage).where(LLMUsage.interview_id == interview.id))
+    if recording is not None:
+        db.delete(recording)
+    db.delete(interview)
+    db.commit()
 
 
 def resolve_candidate_interview_assignment(

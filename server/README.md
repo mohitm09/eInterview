@@ -66,6 +66,7 @@ Candidate routes:
 - `GET /interviews/{interview_identifier}/history`
 - `POST /interviews/{interview_identifier}/recording` (multipart field `recording_file`)
 - `GET /candidates/{assignment_id}/recording` (admin-only signed playback URL)
+- `POST /candidates/{assignment_id}/interview/refresh` (admin-only reset)
 
 Questions are displayed and read aloud before their server-issued 60-second timer
 starts. The candidate client starts the timer after speech playback finishes; the
@@ -79,6 +80,9 @@ records 160×90 video at 1 fps with low-bitrate audio; recordings are capped at
 10 MiB and one hour, then stored privately in the configured Supabase bucket under
 `SUPABASE_RECORDING_PREFIX` (default `recordings`). Admins can view recordings from
 the candidate list using a short-lived signed URL.
+Once an interview starts, its share link is disabled in the admin UI. Admins can
+refresh it to remove the questions, answers, scoring usage, and Supabase recording;
+the same interview link then becomes available again.
 The mock mode returns deterministic bounded scores and justifications; LiteLLM mode
 uses a strict JSON schema, low temperature, and one retry for invalid structured output.
 Scoring calls are recorded in `llm_usage` with provider-reported token counts and cost.

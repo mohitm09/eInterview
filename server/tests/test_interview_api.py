@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 
+import httpx
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
@@ -239,6 +240,142 @@ def test_candidate_recording_upload_rejects_files_over_10_mib(monkeypatch):
 
     assert response.status_code == 413
     assert upload_called is False
+
+
+def test_admin_refresh_removes_interview_data_and_recording(monkeypatch):
+    question = start_interview()["question"]
+    assert submit_answer(question["id"]).status_code == 200
+    assert (
+        client.get(
+            f"/candidates/{candidate_assignment_id}",
+            headers=admin_auth_headers(),
+        ).json()["interview_started"]
+        is True
+    )
+    with Session(engine) as db:
+        interview = db.scalar(
+            select(models.Interview).where(
+                models.Interview.candidate_assignment_id == candidate_assignment_id
+            )
+        )
+        interview_id_value = interview.id
+        recording_path = (
+            f"eInterview/recordings/interviews/{interview.id}/recording.webm"
+        )
+        db.add(
+            models.InterviewRecording(
+                interview_id=interview.id,
+                storage_path=recording_path,
+                content_type="video/webm",
+                file_size=10,
+            )
+        )
+        db.commit()
+    deleted_recording_paths = []
+    monkeypatch.setattr(
+        "main.delete_interview_recording",
+        deleted_recording_paths.append,
+    )
+
+    refreshed = client.post(
+        f"/candidates/{candidate_assignment_id}/interview/refresh",
+        headers=admin_auth_headers(),
+    )
+
+    assert refreshed.status_code == 204
+    assert deleted_recording_paths == [recording_path]
+    assert (
+        client.get(
+            f"/candidates/{candidate_assignment_id}",
+            headers=admin_auth_headers(),
+        ).json()["interview_started"]
+        is False
+    )
+    with Session(engine) as db:
+        assert db.get(models.Interview, interview_id_value) is None
+        assert (
+            db.scalar(
+                select(models.Answer.id).where(
+                    models.Answer.question_id == question["id"]
+                )
+            )
+            is None
+        )
+        assert (
+            db.scalar(
+                select(models.Question.id).where(
+                    models.Question.interview_id == interview_id_value
+                )
+            )
+            is None
+        )
+        assert (
+            db.scalar(
+                select(models.LLMUsage.id).where(
+                    models.LLMUsage.interview_id == interview_id_value
+                )
+            )
+            is None
+        )
+        assert (
+            db.scalar(
+                select(models.InterviewRecording.id).where(
+                    models.InterviewRecording.interview_id == interview_id_value
+                )
+            )
+            is None
+        )
+
+    restarted = start_interview()
+    assert restarted["question"]["skill"] == "Introduction"
+
+
+def test_admin_refresh_retains_interview_when_recording_removal_fails(monkeypatch):
+    question = start_interview()["question"]
+    with Session(engine) as db:
+        interview = db.scalar(
+            select(models.Interview).where(
+                models.Interview.candidate_assignment_id == candidate_assignment_id
+            )
+        )
+        interview_id_value = interview.id
+        db.add(
+            models.InterviewRecording(
+                interview_id=interview_id_value,
+                storage_path="eInterview/recordings/interviews/9/recording.webm",
+                content_type="video/webm",
+                file_size=10,
+            )
+        )
+        db.commit()
+
+    def fail_delete(_path):
+        request = httpx.Request("DELETE", "https://storage.example/object")
+        response = httpx.Response(403, request=request)
+        raise httpx.HTTPStatusError(
+            "Storage deletion denied",
+            request=request,
+            response=response,
+        )
+
+    monkeypatch.setattr("main.delete_interview_recording", fail_delete)
+
+    refreshed = client.post(
+        f"/candidates/{candidate_assignment_id}/interview/refresh",
+        headers=admin_auth_headers(),
+    )
+
+    assert refreshed.status_code == 502
+    with Session(engine) as db:
+        assert (
+            db.scalar(
+                select(models.Question.id).where(
+                    models.Question.interview_id == interview_id_value
+                )
+            )
+            is not None
+        )
+        assert db.get(models.Question, question["id"]) is not None
 
 
 def test_interview_history_contains_saved_question_and_answer():

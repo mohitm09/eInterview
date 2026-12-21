@@ -1,7 +1,11 @@
 import httpx
 import pytest
 
-from storage import delete_resume, upload_interview_recording
+from storage import (
+    delete_interview_recording,
+    delete_resume,
+    upload_interview_recording,
+)
 
 
 def test_delete_resume_uses_bucket_remove_endpoint(monkeypatch):
@@ -68,3 +72,29 @@ def test_upload_interview_recording_uses_recordings_prefix(monkeypatch):
         "eInterview/recordings/interviews/15/recording.webm"
     )
     assert captured["kwargs"]["headers"]["Content-Type"] == "video/webm"
+
+
+def test_delete_interview_recording_uses_recordings_prefix(monkeypatch):
+    monkeypatch.setenv("SUPABASE_URL", "https://project.supabase.co")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", "test-service-role")
+    monkeypatch.setenv("SUPABASE_RESUME_BUCKET", "eInterview")
+    monkeypatch.setenv("SUPABASE_RECORDING_PREFIX", "recordings")
+    captured = {}
+
+    def fake_request(method, url, **kwargs):
+        captured["method"] = method
+        captured["url"] = url
+        captured["kwargs"] = kwargs
+        return httpx.Response(200, json=[], request=httpx.Request(method, url))
+
+    monkeypatch.setattr("storage.httpx.request", fake_request)
+
+    delete_interview_recording("eInterview/recordings/interviews/15/recording.webm")
+
+    assert captured["method"] == "DELETE"
+    assert captured["url"] == (
+        "https://project.supabase.co/storage/v1/object/eInterview"
+    )
+    assert captured["kwargs"]["json"] == {
+        "prefixes": ["recordings/interviews/15/recording.webm"]
+    }

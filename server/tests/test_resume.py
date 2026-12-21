@@ -374,13 +374,31 @@ def test_deleting_assignment_removes_resume_file_and_embedding(monkeypatch):
     assert upload.status_code == 200
     resume_path = upload.json()["resume_path"]
     assert resume_path.startswith("eInterview/resumes/")
-    deleted_paths = []
-    monkeypatch.setattr("main.delete_resume", deleted_paths.append)
+    deleted_resume_paths = []
+    deleted_recording_paths = []
+    monkeypatch.setattr("main.delete_resume", deleted_resume_paths.append)
+    monkeypatch.setattr(
+        "main.delete_interview_recording",
+        deleted_recording_paths.append,
+    )
 
     with Session(engine) as db:
         assignment = db.get(models.CandidateAssignment, candidate_id)
         profile_id = assignment.candidate_id
         assert assignment.resume_embedding is not None
+        interview = models.Interview(candidate_assignment_id=assignment.id)
+        db.add(interview)
+        db.flush()
+        recording_path = "eInterview/recordings/interviews/9/recording.webm"
+        db.add(
+            models.InterviewRecording(
+                interview_id=interview.id,
+                storage_path=recording_path,
+                content_type="video/webm",
+                file_size=10,
+            )
+        )
+        db.commit()
 
     deleted = client.delete(
         f"/candidates/{candidate_id}",
@@ -388,7 +406,8 @@ def test_deleting_assignment_removes_resume_file_and_embedding(monkeypatch):
     )
 
     assert deleted.status_code == 204
-    assert deleted_paths == [resume_path]
+    assert deleted_resume_paths == [resume_path]
+    assert deleted_recording_paths == [recording_path]
     with Session(engine) as db:
         assert db.get(models.CandidateAssignment, candidate_id) is None
         assert db.get(models.Candidate, profile_id) is not None
@@ -411,13 +430,36 @@ def test_assignment_is_retained_when_resume_delete_fails(monkeypatch):
             response=response,
         )
 
+    deleted_recording_paths = []
     monkeypatch.setattr("main.delete_resume", fail_delete)
+    monkeypatch.setattr(
+        "main.delete_interview_recording",
+        deleted_recording_paths.append,
+    )
+    with Session(engine) as db:
+        assignment = db.get(models.CandidateAssignment, candidate_id)
+        interview = models.Interview(candidate_assignment_id=assignment.id)
+        db.add(interview)
+        db.flush()
+        recording_path = "eInterview/recordings/interviews/9/recording.webm"
+        db.add(
+            models.InterviewRecording(
+                interview_id=interview.id,
+                storage_path=recording_path,
+                content_type="video/webm",
+                file_size=10,
+            )
+        )
+        db.commit()
+
     deleted = client.delete(
         f"/candidates/{candidate_id}",
         headers=admin_headers(),
     )
 
-    assert deleted.status_code == 500
+    assert deleted.status_code == 502
+    assert "resume (Supabase returned HTTP 403)" in deleted.json()["detail"]
+    assert deleted_recording_paths == [recording_path]
     with Session(engine) as db:
         assert db.get(models.CandidateAssignment, candidate_id) is not None
 
