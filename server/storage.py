@@ -4,11 +4,14 @@ from urllib.parse import quote
 import httpx
 
 
-def _configuration() -> tuple[str, str, str, str]:
+def _configuration(
+    prefix_env: str = "SUPABASE_RESUME_PREFIX",
+    default_prefix: str = "resumes",
+) -> tuple[str, str, str, str]:
     url = (os.getenv("SUPABASE_URL") or "").rstrip("/")
     key = os.getenv("SUPABASE_SERVICE_ROLE_KEY") or ""
     bucket = os.getenv("SUPABASE_RESUME_BUCKET", "eInterview")
-    prefix = (os.getenv("SUPABASE_RESUME_PREFIX", "resumes")).strip("/")
+    prefix = (os.getenv(prefix_env, default_prefix)).strip("/")
     if not url:
         raise RuntimeError("SUPABASE_URL is required")
     if not key:
@@ -31,7 +34,39 @@ def upload_resume(
     *,
     content_type: str,
 ) -> str:
-    url, key, bucket, prefix = _configuration()
+    return _upload_object(
+        object_name,
+        content,
+        content_type=content_type,
+        prefix_env="SUPABASE_RESUME_PREFIX",
+        default_prefix="resumes",
+    )
+
+
+def upload_interview_recording(
+    object_name: str,
+    content: bytes,
+    *,
+    content_type: str,
+) -> str:
+    return _upload_object(
+        object_name,
+        content,
+        content_type=content_type,
+        prefix_env="SUPABASE_RECORDING_PREFIX",
+        default_prefix="recordings",
+    )
+
+
+def _upload_object(
+    object_name: str,
+    content: bytes,
+    *,
+    content_type: str,
+    prefix_env: str,
+    default_prefix: str,
+) -> str:
+    url, key, bucket, prefix = _configuration(prefix_env, default_prefix)
     full_object_name = f"{prefix}/{object_name}" if prefix else object_name
     encoded_name = quote(full_object_name, safe="/")
     response = httpx.post(
@@ -47,13 +82,36 @@ def upload_resume(
 def delete_resume(resume_path: str | None) -> None:
     if not resume_path:
         return
-    url, key, bucket, prefix = _configuration()
+    _delete_object(
+        resume_path,
+        prefix_env="SUPABASE_RESUME_PREFIX",
+        default_prefix="resumes",
+    )
+
+
+def delete_interview_recording(recording_path: str | None) -> None:
+    if not recording_path:
+        return
+    _delete_object(
+        recording_path,
+        prefix_env="SUPABASE_RECORDING_PREFIX",
+        default_prefix="recordings",
+    )
+
+
+def _delete_object(
+    storage_path: str,
+    *,
+    prefix_env: str,
+    default_prefix: str,
+) -> None:
+    url, key, bucket, prefix = _configuration(prefix_env, default_prefix)
     bucket_prefix = f"{bucket}/"
-    if not resume_path.startswith(bucket_prefix):
-        raise RuntimeError("Resume path does not belong to the configured bucket")
-    object_name = resume_path[len(bucket_prefix) :]
+    if not storage_path.startswith(bucket_prefix):
+        raise RuntimeError("Storage path does not belong to the configured bucket")
+    object_name = storage_path[len(bucket_prefix) :]
     if prefix and not object_name.startswith(f"{prefix}/"):
-        raise RuntimeError("Resume path does not belong to the configured folder")
+        raise RuntimeError("Storage path does not belong to the configured folder")
 
     response = httpx.request(
         "DELETE",
@@ -70,9 +128,41 @@ def create_resume_signed_url(
     *,
     expires_in: int = 3600,
 ) -> str:
-    url, key, bucket, _ = _configuration()
-    parts = resume_path.split("/", 1)
-    object_name = parts[1] if len(parts) == 2 and parts[0] == bucket else resume_path
+    return _create_signed_url(
+        resume_path,
+        expires_in=expires_in,
+        prefix_env="SUPABASE_RESUME_PREFIX",
+        default_prefix="resumes",
+    )
+
+
+def create_recording_signed_url(
+    recording_path: str,
+    *,
+    expires_in: int = 3600,
+) -> str:
+    return _create_signed_url(
+        recording_path,
+        expires_in=expires_in,
+        prefix_env="SUPABASE_RECORDING_PREFIX",
+        default_prefix="recordings",
+    )
+
+
+def _create_signed_url(
+    storage_path: str,
+    *,
+    expires_in: int,
+    prefix_env: str,
+    default_prefix: str,
+) -> str:
+    url, key, bucket, prefix = _configuration(prefix_env, default_prefix)
+    bucket_prefix = f"{bucket}/"
+    if not storage_path.startswith(bucket_prefix):
+        raise RuntimeError("Storage path does not belong to the configured bucket")
+    object_name = storage_path[len(bucket_prefix) :]
+    if prefix and not object_name.startswith(f"{prefix}/"):
+        raise RuntimeError("Storage path does not belong to the configured folder")
     response = httpx.post(
         f"{url}/storage/v1/object/sign/{quote(bucket, safe='')}/{quote(object_name, safe='/')}",
         headers={**_headers(key), "Content-Type": "application/json"},

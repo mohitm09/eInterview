@@ -30,10 +30,11 @@ client = TestClient(app)
 candidate_assignment_id = 0
 interview_id = ""
 candidate_headers = {}
+admin_id = 0
 
 
 def setup_function():
-    global candidate_assignment_id, interview_id, candidate_headers
+    global admin_id, candidate_assignment_id, interview_id, candidate_headers
     app.dependency_overrides[get_db] = override_db
     with Session(engine) as db:
         for table in reversed(Base.metadata.sorted_tables):
@@ -41,6 +42,13 @@ def setup_function():
 
         organization = models.Organization(name="Interview Test Organization")
         db.add(organization)
+        db.flush()
+        admin = models.Admin(
+            org_id=organization.id,
+            email="interview-admin@example.com",
+            password_hash=hash_password("admin-password"),
+        )
+        db.add(admin)
         db.flush()
         event = models.Event(org_id=organization.id, name="Interview Test Event")
         db.add(event)
@@ -71,6 +79,7 @@ def setup_function():
         )
         db.add(assignment)
         db.commit()
+        admin_id = admin.id
         candidate_assignment_id = assignment.id
         interview_id = assignment.interview_id
 
@@ -91,11 +100,47 @@ def start_interview():
 
 
 def submit_answer(question_id, text="I know."):
+    timer_response = client.post(
+        f"/interviews/{interview_id}/questions/{question_id}/start-timer",
+        headers=candidate_headers,
+    )
+    assert timer_response.status_code == 200
     return client.post(
         f"/interviews/{interview_id}/answer",
         headers=candidate_headers,
         json={"question_id": question_id, "text": text},
     )
+
+
+def admin_auth_headers():
+    return {"Authorization": f"Bearer {create_access_token(str(admin_id), 'admin')}"}
+
+
+def test_question_timer_starts_only_after_explicit_request_and_is_idempotent():
+    question = start_interview()["question"]
+    assert question["deadline_at"] is None
+
+    timer_url = f"/interviews/{interview_id}/questions/{question['id']}/start-timer"
+    started = client.post(timer_url, headers=candidate_headers)
+    started_again = client.post(timer_url, headers=candidate_headers)
+
+    assert started.status_code == 200
+    assert started_again.status_code == 200
+    assert started.json()["deadline_at"] == started_again.json()["deadline_at"]
+    assert started.json()["duration_seconds"] == 60
+
+
+def test_answer_is_rejected_before_question_timer_starts():
+    question = start_interview()["question"]
+
+    response = client.post(
+        f"/interviews/{interview_id}/answer",
+        headers=candidate_headers,
+        json={"question_id": question["id"], "text": "An answer."},
+    )
+
+    assert response.status_code == 409
+    assert "timer has not started" in response.json()["detail"].lower()
 
 
 def test_start_returns_intro_and_reuses_pending_question():
@@ -108,7 +153,7 @@ def test_start_returns_intro_and_reuses_pending_question():
 
     assert started["question"]["skill"] == "Introduction"
     assert started["question"]["difficulty"] == 0
-    assert started["question"]["deadline_at"]
+    assert started["question"]["deadline_at"] is None
     assert started_again["question"]["id"] == started["question"]["id"]
     assert next_question.json()["id"] == started["question"]["id"]
     with Session(engine) as db:
@@ -122,6 +167,78 @@ def test_start_returns_intro_and_reuses_pending_question():
             )
             == 1
         )
+
+
+def test_candidate_recording_upload_is_saved_and_admin_can_view_it(monkeypatch):
+    stored = {}
+
+    def fake_upload(object_name, content, *, content_type):
+        stored["object_name"] = object_name
+        stored["content"] = content
+        stored["content_type"] = content_type
+        return f"eInterview/recordings/{object_name}"
+
+    monkeypatch.setattr("main.upload_interview_recording", fake_upload)
+    monkeypatch.setattr(
+        "main.create_recording_signed_url",
+        lambda path, expires_in=3600: "https://storage.example/recording",
+    )
+    started = start_interview()
+    upload = client.post(
+        f"/interviews/{interview_id}/recording",
+        headers=candidate_headers,
+        files={"recording_file": ("recording.webm", b"video-data", "video/webm")},
+    )
+
+    assert upload.status_code == 200
+    assert upload.json() == {"file_size": 10, "content_type": "video/webm"}
+    assert stored["object_name"] == (
+        f"interviews/{started['interview_id']}/recording.webm"
+    )
+    assert stored["content"] == b"video-data"
+
+    with Session(engine) as db:
+        recording = db.scalar(
+            select(models.InterviewRecording).where(
+                models.InterviewRecording.interview_id == started["interview_id"]
+            )
+        )
+        assert recording is not None
+        assert recording.file_size == 10
+
+    admin_view = client.get(
+        f"/candidates/{candidate_assignment_id}/recording",
+        headers=admin_auth_headers(),
+    )
+    assert admin_view.status_code == 200
+    assert admin_view.json()["signed_url"] == "https://storage.example/recording"
+    assert admin_view.json()["file_size"] == 10
+
+
+def test_candidate_recording_upload_rejects_files_over_10_mib(monkeypatch):
+    upload_called = False
+
+    def fake_upload(*args, **kwargs):
+        nonlocal upload_called
+        upload_called = True
+        return "eInterview/recordings/should-not-exist.webm"
+
+    monkeypatch.setattr("main.upload_interview_recording", fake_upload)
+    start_interview()
+    response = client.post(
+        f"/interviews/{interview_id}/recording",
+        headers=candidate_headers,
+        files={
+            "recording_file": (
+                "recording.webm",
+                b"x" * (10 * 1024 * 1024 + 1),
+                "video/webm",
+            )
+        },
+    )
+
+    assert response.status_code == 413
+    assert upload_called is False
 
 
 def test_interview_history_contains_saved_question_and_answer():
@@ -217,7 +334,11 @@ def test_late_answer_is_rejected_and_saved_as_timeout():
         question.asked_at = datetime.now(timezone.utc) - timedelta(seconds=61)
         db.commit()
 
-    response = submit_answer(question_data["id"], text="I have an answer.")
+    response = client.post(
+        f"/interviews/{interview_id}/answer",
+        headers=candidate_headers,
+        json={"question_id": question_data["id"], "text": "I have an answer."},
+    )
 
     assert response.status_code == 409
     assert "time expired" in response.json()["detail"].lower()

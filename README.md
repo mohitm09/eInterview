@@ -123,6 +123,9 @@ Resume files are stored in a private Supabase Storage bucket. Configure
 `SUPABASE_RESUME_PREFIX` in
 `.env`. Download links are generated as short-lived signed URLs through
 `GET /candidates/{assignment_id}/resume/download`.
+Interview recordings use the same private bucket and the `recordings` folder by
+default; set `SUPABASE_RECORDING_PREFIX` to change it. Candidates must consent to
+recording, and uploads are limited to 10 MiB.
 
 ## Resume scoring
 
@@ -145,4 +148,4 @@ Resume files are stored in a private Supabase Storage bucket. Configure
 - GitHub Actions checks for linting, formatting, type checking, backend tests, coverage, and frontend build
 - Admin React shell for event setup, sub-events, candidate creation, and resume uploads
 
-Admin authentication, event and candidate management, resume processing and scoring, the interview state machine with answer scoring, and the candidate join/rules/timed interview UI are implemented. Reports remain planned.
+Admin authentication, event and candidate management, resume processing and scoring, the interview state machine with answer scoring, and the candidate join/rules/timed interview UI are implemented. Shortlisted candidate rows display shareable password-protected interview links and admin-only recording playback. Reports remain planned.

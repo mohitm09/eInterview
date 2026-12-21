@@ -27,6 +27,7 @@ from models import (
     CandidateAssignment,
     Event,
     Interview,
+    InterviewRecording,
     LLMUsage,
     Question,
     SubEvent,
@@ -42,10 +43,18 @@ from agents import (
     ResumeProcessingWorkflow,
     RoleAssigningAgent,
 )
-from storage import create_resume_signed_url, delete_resume, upload_resume
+from storage import (
+    create_recording_signed_url,
+    create_resume_signed_url,
+    delete_interview_recording,
+    delete_resume,
+    upload_interview_recording,
+    upload_resume,
+)
 
 app = FastAPI(title="AI Interview Portal", version="0.1.0")
 INTERVIEW_QUESTION_SECONDS = 60
+MAX_INTERVIEW_RECORDING_BYTES = 10 * 1024 * 1024
 
 app.add_middleware(
     CORSMiddleware,
@@ -239,6 +248,7 @@ class CandidateResponse(BaseModel):
     skills: list[str]
     resume_score: float | None = None
     status: str
+    recording_available: bool = False
 
 
 class CandidateDirectoryResponse(BaseModel):
@@ -278,7 +288,12 @@ class InterviewQuestionResponse(BaseModel):
     skill: str
     difficulty: int
     text: str
+    deadline_at: datetime | None = None
+
+
+class QuestionTimerResponse(BaseModel):
     deadline_at: datetime
+    duration_seconds: int
 
 
 class InterviewStartResponse(BaseModel):
@@ -320,6 +335,18 @@ class InterviewHistoryItem(BaseModel):
 class ResumeDownloadResponse(BaseModel):
     signed_url: str
     expires_in: int
+
+
+class InterviewRecordingUploadResponse(BaseModel):
+    file_size: int
+    content_type: str
+
+
+class InterviewRecordingDownloadResponse(BaseModel):
+    signed_url: str
+    expires_in: int
+    file_size: int
+    content_type: str
 
 
 def get_admin(db: Session, principal: Principal) -> Admin:
@@ -374,7 +401,16 @@ def get_org_candidate_assignment(
 def candidate_assignment_response(
     assignment: CandidateAssignment,
     candidate: Candidate,
+    db: Session,
 ) -> CandidateResponse:
+    recording_available = (
+        db.scalar(
+            select(InterviewRecording.id)
+            .join(Interview, Interview.id == InterviewRecording.interview_id)
+            .where(Interview.candidate_assignment_id == assignment.id)
+        )
+        is not None
+    )
     return CandidateResponse(
         id=assignment.id,
         candidate_id=candidate.id,
@@ -389,6 +425,7 @@ def candidate_assignment_response(
         skills=assignment.skills,
         resume_score=assignment.resume_score,
         status=assignment.status,
+        recording_available=recording_available,
     )
 
 
@@ -464,6 +501,23 @@ def delete_event(
 ):
     admin = get_admin(db, principal)
     event = get_org_event(db, event_id, admin)
+    recording_paths = db.scalars(
+        select(InterviewRecording.storage_path)
+        .join(Interview, Interview.id == InterviewRecording.interview_id)
+        .join(
+            CandidateAssignment,
+            CandidateAssignment.id == Interview.candidate_assignment_id,
+        )
+        .where(CandidateAssignment.event_id == event.id)
+    ).all()
+    for recording_path in recording_paths:
+        try:
+            delete_interview_recording(recording_path)
+        except (httpx.HTTPError, RuntimeError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Event was retained, but an interview recording could not be removed",
+            ) from exc
     db.delete(event)
     db.commit()
 
@@ -639,7 +693,7 @@ def create_candidate(
             detail="Candidate assignment or interview ID already exists",
         ) from exc
     db.refresh(assignment)
-    return candidate_assignment_response(assignment, candidate)
+    return candidate_assignment_response(assignment, candidate, db)
 
 
 @app.get("/candidates", response_model=list[CandidateDirectoryResponse])
@@ -669,7 +723,7 @@ def list_candidates(
         .where(CandidateAssignment.event_id == event_id)
     ).all()
     return [
-        candidate_assignment_response(assignment, candidate)
+        candidate_assignment_response(assignment, candidate, db)
         for assignment, candidate in assignments
     ]
 
@@ -760,7 +814,11 @@ def rank_candidates(
             sub_event_title = sub_event.title if sub_event is not None else None
         ranked.append(
             RankedCandidateResponse(
-                **candidate_assignment_response(assignment, candidate).model_dump(),
+                **candidate_assignment_response(
+                    assignment,
+                    candidate,
+                    db,
+                ).model_dump(),
                 sub_event_title=sub_event_title,
             )
         )
@@ -784,7 +842,7 @@ def get_candidate(
     admin = get_admin(db, principal)
     assignment = get_org_candidate_assignment(db, assignment_id, admin)
     candidate = get_org_candidate(db, assignment.candidate_id, admin)
-    return candidate_assignment_response(assignment, candidate)
+    return candidate_assignment_response(assignment, candidate, db)
 
 
 @app.put("/candidates/{assignment_id}", response_model=CandidateResponse)
@@ -892,7 +950,7 @@ def update_candidate(
         ) from exc
     db.refresh(candidate)
     db.refresh(assignment)
-    return candidate_assignment_response(assignment, candidate)
+    return candidate_assignment_response(assignment, candidate, db)
 
 
 @app.delete("/candidates/{assignment_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -904,13 +962,33 @@ def delete_candidate(
     admin = get_admin(db, principal)
     assignment = get_org_candidate_assignment(db, assignment_id, admin)
     resume_path = assignment.resume_path
+    interview = db.scalar(
+        select(Interview).where(Interview.candidate_assignment_id == assignment.id)
+    )
+    recording = (
+        db.scalar(
+            select(InterviewRecording).where(
+                InterviewRecording.interview_id == interview.id
+            )
+        )
+        if interview is not None
+        else None
+    )
     if resume_path is not None:
         try:
             delete_resume(resume_path)
         except (httpx.HTTPError, RuntimeError) as exc:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="Assignment deleted, but its resume file could not be removed",
+                detail="Assignment was retained, but its resume file could not be removed",
+            ) from exc
+    if recording is not None:
+        try:
+            delete_interview_recording(recording.storage_path)
+        except (httpx.HTTPError, RuntimeError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Assignment was retained, but its interview recording could not be removed",
             ) from exc
     db.delete(assignment)
     db.commit()
@@ -1044,6 +1122,52 @@ def download_candidate_resume(
     return ResumeDownloadResponse(signed_url=signed_url, expires_in=3600)
 
 
+@app.get(
+    "/candidates/{assignment_id}/recording",
+    response_model=InterviewRecordingDownloadResponse,
+)
+def download_candidate_interview_recording(
+    assignment_id: int,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_admin),
+):
+    admin = get_admin(db, principal)
+    assignment = get_org_candidate_assignment(db, assignment_id, admin)
+    interview = db.scalar(
+        select(Interview).where(Interview.candidate_assignment_id == assignment.id)
+    )
+    recording = (
+        db.scalar(
+            select(InterviewRecording).where(
+                InterviewRecording.interview_id == interview.id
+            )
+        )
+        if interview is not None
+        else None
+    )
+    if recording is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Interview recording not found",
+        )
+    try:
+        signed_url = create_recording_signed_url(
+            recording.storage_path,
+            expires_in=3600,
+        )
+    except (httpx.HTTPError, RuntimeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Signed interview recording URL could not be created: {exc}",
+        ) from exc
+    return InterviewRecordingDownloadResponse(
+        signed_url=signed_url,
+        expires_in=3600,
+        file_size=recording.file_size,
+        content_type=recording.content_type,
+    )
+
+
 def resolve_candidate_interview_assignment(
     identifier: str,
     principal: Principal,
@@ -1154,16 +1278,19 @@ def activate_question_timer(db: Session, question: Question) -> datetime:
     return as_utc(asked_at) + timedelta(seconds=INTERVIEW_QUESTION_SECONDS)
 
 
-def interview_question_response(
-    db: Session,
-    question: Question,
-) -> InterviewQuestionResponse:
+def question_deadline(question: Question) -> datetime | None:
+    if question.asked_at is None:
+        return None
+    return as_utc(question.asked_at) + timedelta(seconds=INTERVIEW_QUESTION_SECONDS)
+
+
+def interview_question_response(question: Question) -> InterviewQuestionResponse:
     return InterviewQuestionResponse(
         id=question.id,
         skill=question.skill,
         difficulty=question.difficulty,
         text=question.text,
-        deadline_at=activate_question_timer(db, question),
+        deadline_at=question_deadline(question),
     )
 
 
@@ -1260,17 +1387,14 @@ def get_active_interview_question(
     question = create_next_interview_question(db, interview, assignment)
     if question is None:
         return None
-    deadline = activate_question_timer(db, question)
-    if datetime.now(timezone.utc) < deadline:
+    deadline = question_deadline(question)
+    if deadline is None or datetime.now(timezone.utc) < deadline:
         return question
 
     record_timed_out_answer(db, interview, assignment, question)
     if interview.ended_at is not None:
         return None
-    question = create_next_interview_question(db, interview, assignment)
-    if question is not None:
-        activate_question_timer(db, question)
-    return question
+    return create_next_interview_question(db, interview, assignment)
 
 
 @app.post(
@@ -1316,7 +1440,7 @@ def start_interview(
         question_count=question_count,
         final_status=interview.final_status,
         question=(
-            interview_question_response(db, question) if question is not None else None
+            interview_question_response(question) if question is not None else None
         ),
     )
 
@@ -1349,7 +1473,133 @@ def next_interview_question(
     question = get_active_interview_question(db, interview, assignment)
     if question is None:
         return None
-    return interview_question_response(db, question)
+    return interview_question_response(question)
+
+
+@app.post(
+    "/interviews/{interview_identifier}/questions/{question_id}/start-timer",
+    response_model=QuestionTimerResponse,
+)
+def start_question_timer(
+    interview_identifier: str,
+    question_id: int,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_candidate),
+):
+    assignment = resolve_candidate_interview_assignment(
+        interview_identifier,
+        principal,
+        db,
+    )
+    interview = db.scalar(
+        select(Interview).where(Interview.candidate_assignment_id == assignment.id)
+    )
+    if interview is None or interview.ended_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Interview is not active",
+        )
+
+    question = db.get(Question, question_id)
+    if question is None or question.interview_id != interview.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Question not found for this interview",
+        )
+    pending_question = current_unanswered_question(db, interview)
+    if pending_question is None or pending_question.id != question.id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Timer can only be started for the current unanswered question",
+        )
+
+    deadline = question_deadline(question)
+    if deadline is not None and datetime.now(timezone.utc) >= deadline:
+        record_timed_out_answer(db, interview, assignment, question)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Question time expired; request the next question",
+        )
+    deadline = activate_question_timer(db, question)
+    return QuestionTimerResponse(
+        deadline_at=deadline,
+        duration_seconds=INTERVIEW_QUESTION_SECONDS,
+    )
+
+
+@app.post(
+    "/interviews/{interview_identifier}/recording",
+    response_model=InterviewRecordingUploadResponse,
+)
+async def upload_interview_recording_file(
+    interview_identifier: str,
+    recording_file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_candidate),
+):
+    assignment = resolve_candidate_interview_assignment(
+        interview_identifier,
+        principal,
+        db,
+    )
+    interview = db.scalar(
+        select(Interview).where(Interview.candidate_assignment_id == assignment.id)
+    )
+    if interview is None or interview.started_at is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Interview has not been started",
+        )
+
+    content_type = (recording_file.content_type or "").split(";", maxsplit=1)[0]
+    if content_type not in {"video/webm", "video/mp4"}:
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail="Interview recording must be a WebM or MP4 video",
+        )
+
+    content = await recording_file.read(MAX_INTERVIEW_RECORDING_BYTES + 1)
+    if not content:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Interview recording is empty",
+        )
+    if len(content) > MAX_INTERVIEW_RECORDING_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail="Interview recording exceeds 10 MiB",
+        )
+
+    extension = "webm" if content_type == "video/webm" else "mp4"
+    object_name = f"interviews/{interview.id}/recording.{extension}"
+    try:
+        storage_path = upload_interview_recording(
+            object_name,
+            content,
+            content_type=content_type,
+        )
+    except (httpx.HTTPError, RuntimeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Interview recording could not be stored in Supabase: {exc}",
+        ) from exc
+
+    stored_recording = db.scalar(
+        select(InterviewRecording).where(
+            InterviewRecording.interview_id == interview.id
+        )
+    )
+    if stored_recording is None:
+        stored_recording = InterviewRecording(interview_id=interview.id)
+        db.add(stored_recording)
+    stored_recording.storage_path = storage_path
+    stored_recording.content_type = content_type
+    stored_recording.file_size = len(content)
+    db.commit()
+    return InterviewRecordingUploadResponse(
+        file_size=len(content),
+        content_type=content_type,
+    )
 
 
 @app.get(
@@ -1443,7 +1693,12 @@ def submit_interview_answer(
             detail="Answer the current question before submitting another",
         )
 
-    deadline = activate_question_timer(db, question)
+    deadline = question_deadline(question)
+    if deadline is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Question timer has not started yet",
+        )
     received_at = datetime.now(timezone.utc)
     if received_at >= deadline:
         record_timed_out_answer(db, interview, assignment, question)

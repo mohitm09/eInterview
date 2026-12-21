@@ -216,6 +216,37 @@ button {
   line-height: 1.45;
   white-space: pre-wrap;
 }
+.speech-start-control {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-top: 12px;
+}
+.speech-start-control p {
+  margin: 0;
+}
+.recording-consent {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 20px 0;
+  font-weight: 500;
+}
+.recording-consent input {
+  width: auto;
+  margin-top: 3px;
+}
+.recording-indicator {
+  min-height: 20px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.interview-link-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 .candidate-answer-form {
   display: grid;
   gap: 10px;
@@ -683,6 +714,16 @@ td small {
 }
 .score-modal {
   width: min(680px, 100%);
+}
+.recording-modal {
+  width: min(960px, 100%);
+}
+.interview-recording-player {
+  display: block;
+  width: calc(100% - 44px);
+  max-height: min(68vh, 640px);
+  margin: 18px 22px;
+  background: #111827;
 }
 .score-subtitle {
   margin: 4px 22px 14px;

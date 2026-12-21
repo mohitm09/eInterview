@@ -60,13 +60,25 @@ Candidate routes:
 
 - `POST /interviews/{interview_identifier}/start`
 - `GET /interviews/{interview_identifier}/next-question`
+- `POST /interviews/{interview_identifier}/questions/{question_id}/start-timer`
 - `POST /interviews/{interview_identifier}/answer`
 - `POST /interviews/{interview_identifier}/finish`
 - `GET /interviews/{interview_identifier}/history`
+- `POST /interviews/{interview_identifier}/recording` (multipart field `recording_file`)
+- `GET /candidates/{assignment_id}/recording` (admin-only signed playback URL)
 
-Questions have a server-issued 60-second deadline. Expired questions are saved with
-a zero score and the interview advances; submitted elapsed time is calculated by the
-server. Answer submissions require a question ID and answer text.
+Questions are displayed and read aloud before their server-issued 60-second timer
+starts. The candidate client starts the timer after speech playback finishes; the
+start request is idempotent and repeated requests do not extend the deadline.
+Candidates can dictate answers with browser speech recognition. Expired questions
+are saved with a zero score and the interview advances; submitted elapsed time is
+calculated by the server. Answer submissions require a question ID and answer text,
+and are rejected until the timer has started.
+Candidates must consent to camera and microphone recording to start. The browser
+records 160×90 video at 1 fps with low-bitrate audio; recordings are capped at
+10 MiB and one hour, then stored privately in the configured Supabase bucket under
+`SUPABASE_RECORDING_PREFIX` (default `recordings`). Admins can view recordings from
+the candidate list using a short-lived signed URL.
 The mock mode returns deterministic bounded scores and justifications; LiteLLM mode
 uses a strict JSON schema, low temperature, and one retry for invalid structured output.
 Scoring calls are recorded in `llm_usage` with provider-reported token counts and cost.

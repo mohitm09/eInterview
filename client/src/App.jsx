@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
 
 const API_URL = import.meta.env.VITE_API_URL || '/api'
+const MAX_RECORDING_BYTES = 10 * 1024 * 1024
+const MAX_RECORDING_DURATION_MS = 60 * 60 * 1000
 const CANDIDATE_STATUS_LABELS = {
   pending: 'Pending',
   resume_processed: 'Resume processed',
@@ -18,6 +20,28 @@ const CANDIDATE_STATUS_LABELS = {
  * @property {string} [phone]
  * @property {string} [sub_event_id]
  * @property {string} [password]
+ */
+
+/**
+ * @typedef {{ transcript: string }} RecognitionAlternative
+ * @typedef {{ isFinal: boolean, [index: number]: RecognitionAlternative }} RecognitionResult
+ * @typedef {{ resultIndex: number, results: ArrayLike<RecognitionResult> }} RecognitionResultEvent
+ * @typedef {{
+ *   lang: string,
+ *   continuous: boolean,
+ *   interimResults: boolean,
+ *   onresult: ((event: RecognitionResultEvent) => void) | null,
+ *   onerror: ((event: { error: string }) => void) | null,
+ *   onend: (() => void) | null,
+ *   start: () => void,
+ *   stop: () => void,
+ *   abort: () => void,
+ * }} SpeechRecognizer
+ * @typedef {new () => SpeechRecognizer} SpeechRecognizerConstructor
+ * @typedef {Window & {
+ *   SpeechRecognition?: SpeechRecognizerConstructor,
+ *   webkitSpeechRecognition?: SpeechRecognizerConstructor,
+ * }} SpeechWindow
  */
 
 function Toast({ toast, onDismiss }) {
@@ -40,18 +64,51 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
   const [history, setHistory] = useState([])
   const [remainingSeconds, setRemainingSeconds] = useState(60)
   const [busy, setBusy] = useState(false)
+  const [recordingConsent, setRecordingConsent] = useState(false)
+  const [recordingStatus, setRecordingStatus] = useState('idle')
+  const [recordingBytes, setRecordingBytes] = useState(0)
+  const [timerStarting, setTimerStarting] = useState(false)
+  const [recognizing, setRecognizing] = useState(false)
+  const [interimTranscript, setInterimTranscript] = useState('')
+  const [speechMessage, setSpeechMessage] = useState('')
   const [error, setError] = useState('')
   const [finalStatus, setFinalStatus] = useState('')
   const expiredQuestionId = useRef(null)
+  const timerStartingId = useRef(null)
+  const timerStartedQuestionId = useRef(null)
+  const recognitionRef = useRef(null)
+  const answerTextRef = useRef('')
+  const mediaRecorderRef = useRef(null)
+  const recordingStreamsRef = useRef([])
+  const recordingDrawIntervalRef = useRef(null)
+  const recordingTimerRef = useRef(null)
+  const recordingChunksRef = useRef([])
+  const recordingBytesRef = useRef(0)
+  const recordingBlobRef = useRef(null)
+  const recordingUploadedRef = useRef(false)
+  const recordingUploadRequestedRef = useRef(false)
+  const recordingStopReasonRef = useRef('')
+  const recordingStopPromiseRef = useRef(null)
+  const recordingResolveRef = useRef(null)
+  const recordingRejectRef = useRef(null)
+  const interviewStartedRef = useRef(false)
+  const recordingWasStartedRef = useRef(false)
+  const recordingLimitFinishRef = useRef(false)
   const speechSupported = typeof window !== 'undefined' && 'speechSynthesis' in window
+  const recognitionConstructor =
+    typeof window !== 'undefined'
+      ? /** @type {SpeechWindow} */ (window).SpeechRecognition ||
+        /** @type {SpeechWindow} */ (window).webkitSpeechRecognition
+      : undefined
 
   const request = useCallback(
     async (path, options = {}) => {
+      const isMultipart = options.body instanceof FormData
       const response = await fetch(`${API_URL}${path}`, {
         ...options,
         headers: {
           Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
+          ...(isMultipart ? {} : { 'Content-Type': 'application/json' }),
           ...options.headers,
         },
       })
@@ -71,9 +128,190 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
     [token],
   )
 
+  const uploadRecordingBlob = useCallback(
+    async (blob) => {
+      const body = new FormData()
+      body.append('recording_file', blob, 'interview-recording.webm')
+      await request(`/interviews/${encodeURIComponent(interviewId)}/recording`, {
+        method: 'POST',
+        body,
+      })
+      recordingUploadedRef.current = true
+      setRecordingStatus('uploaded')
+    },
+    [interviewId, request],
+  )
+
+  const stopRecordingAndUpload = useCallback(
+    (shouldUpload = true, reason = 'manual') => {
+      const recorder = mediaRecorderRef.current
+      if (!recorder || recorder.state === 'inactive') {
+        if (recordingStopPromiseRef.current) return recordingStopPromiseRef.current
+        if (!shouldUpload || recordingUploadedRef.current) return Promise.resolve()
+        if (!recordingBlobRef.current) {
+          return Promise.reject(new Error('No interview recording is available to upload.'))
+        }
+        setRecordingStatus('uploading')
+        return uploadRecordingBlob(recordingBlobRef.current)
+      }
+
+      recordingUploadRequestedRef.current = shouldUpload
+      recordingStopReasonRef.current = reason
+      setRecordingStatus(shouldUpload ? 'uploading' : 'idle')
+      recordingStopPromiseRef.current = new Promise((resolve, reject) => {
+        recordingResolveRef.current = resolve
+        recordingRejectRef.current = reject
+      })
+      recorder.stop()
+      return recordingStopPromiseRef.current
+    },
+    [uploadRecordingBlob],
+  )
+
+  async function startInterviewRecording() {
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      throw new Error('This browser cannot record video. Please use a supported browser.')
+    }
+    if (typeof HTMLCanvasElement.prototype.captureStream !== 'function') {
+      throw new Error('This browser cannot create a low-bandwidth interview recording.')
+    }
+
+    const cameraStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        channelCount: 1,
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+      video: {
+        width: { ideal: 160 },
+        height: { ideal: 90 },
+        frameRate: { ideal: 1, max: 1 },
+      },
+    })
+
+    let recordingStream
+    try {
+      const video = document.createElement('video')
+      video.muted = true
+      video.playsInline = true
+      video.srcObject = cameraStream
+      await video.play()
+
+      const canvas = document.createElement('canvas')
+      canvas.width = 160
+      canvas.height = 90
+      const context = canvas.getContext('2d')
+      if (!context) throw new Error('Could not initialize the low-bandwidth video recorder.')
+      context.drawImage(video, 0, 0, canvas.width, canvas.height)
+      recordingStream = canvas.captureStream(1)
+      const audioTrack = cameraStream.getAudioTracks()[0]
+      if (!audioTrack) throw new Error('Microphone access is required to record the interview.')
+      recordingStream.addTrack(audioTrack)
+
+      const mimeType = ['video/webm;codecs=vp8,opus', 'video/webm'].find((type) =>
+        MediaRecorder.isTypeSupported(type),
+      )
+      if (!mimeType) throw new Error('This browser does not support WebM video recording.')
+
+      const recorder = new MediaRecorder(recordingStream, {
+        mimeType,
+        videoBitsPerSecond: 5000,
+        audioBitsPerSecond: 12000,
+      })
+      recordingChunksRef.current = []
+      recordingBytesRef.current = 0
+      recordingBlobRef.current = null
+      recordingUploadedRef.current = false
+      recordingUploadRequestedRef.current = false
+      recordingStopPromiseRef.current = null
+      recordingStreamsRef.current = [cameraStream, recordingStream]
+      recordingDrawIntervalRef.current = window.setInterval(() => {
+        if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+          context.drawImage(video, 0, 0, canvas.width, canvas.height)
+        }
+      }, 1000)
+      mediaRecorderRef.current = recorder
+      recorder.ondataavailable = (event) => {
+        if (!event.data.size) return
+        if (recordingBytesRef.current + event.data.size > MAX_RECORDING_BYTES) {
+          void stopRecordingAndUpload(true, 'size-limit').catch((recordingError) => {
+            setError(`Recording could not be uploaded: ${recordingError.message}`)
+          })
+          return
+        }
+        recordingChunksRef.current.push(event.data)
+        recordingBytesRef.current += event.data.size
+        setRecordingBytes(recordingBytesRef.current)
+      }
+      recorder.onstop = async () => {
+        if (recordingDrawIntervalRef.current !== null) {
+          window.clearInterval(recordingDrawIntervalRef.current)
+          recordingDrawIntervalRef.current = null
+        }
+        if (recordingTimerRef.current !== null) {
+          window.clearTimeout(recordingTimerRef.current)
+          recordingTimerRef.current = null
+        }
+        for (const stream of recordingStreamsRef.current) {
+          for (const track of stream.getTracks()) track.stop()
+        }
+        recordingStreamsRef.current = []
+        mediaRecorderRef.current = null
+
+        const recording = new Blob(recordingChunksRef.current, { type: 'video/webm' })
+        recordingBlobRef.current = recording
+        try {
+          if (recordingUploadRequestedRef.current) {
+            if (!recording.size) throw new Error('The interview recording is empty.')
+            if (recording.size > MAX_RECORDING_BYTES) {
+              throw new Error('The interview recording exceeded the 10 MiB limit.')
+            }
+            await uploadRecordingBlob(recording)
+          } else {
+            setRecordingStatus('idle')
+          }
+          const resolve = recordingResolveRef.current
+          recordingResolveRef.current = null
+          recordingRejectRef.current = null
+          recordingStopPromiseRef.current = null
+          resolve?.()
+        } catch (recordingError) {
+          setRecordingStatus('error')
+          const reject = recordingRejectRef.current
+          recordingResolveRef.current = null
+          recordingRejectRef.current = null
+          recordingStopPromiseRef.current = null
+          reject?.(recordingError)
+          setError(`Interview recording upload failed: ${recordingError.message}`)
+        }
+        if (recordingStopReasonRef.current === 'size-limit' && interviewStartedRef.current) {
+          setError('The recording reached 10 MiB. The interview is ending to preserve the limit.')
+          void finishAfterRecordingLimit()
+        }
+      }
+      recorder.start(5000)
+      setRecordingStatus('recording')
+    } catch (recordingError) {
+      if (recordingDrawIntervalRef.current !== null) {
+        window.clearInterval(recordingDrawIntervalRef.current)
+        recordingDrawIntervalRef.current = null
+      }
+      for (const track of recordingStream?.getTracks() || []) track.stop()
+      for (const track of cameraStream.getTracks()) track.stop()
+      mediaRecorderRef.current = null
+      recordingStreamsRef.current = []
+      throw recordingError
+    }
+  }
+
   const showQuestion = useCallback((nextQuestion, completedStatus = 'completed') => {
     setAnswer('')
+    answerTextRef.current = ''
+    setInterimTranscript('')
+    setSpeechMessage('')
     setError('')
+    timerStartedQuestionId.current = nextQuestion?.deadline_at ? nextQuestion.id : null
     if (!nextQuestion) {
       setQuestion(null)
       setFinalStatus(completedStatus || 'completed')
@@ -82,7 +320,9 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
     }
     setQuestion(nextQuestion)
     setRemainingSeconds(
-      Math.max(0, Math.ceil((Date.parse(nextQuestion.deadline_at) - Date.now()) / 1000)),
+      nextQuestion.deadline_at
+        ? Math.max(0, Math.ceil((Date.parse(nextQuestion.deadline_at) - Date.now()) / 1000))
+        : 60,
     )
     setPhase('interview')
   }, [])
@@ -92,22 +332,115 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
     setHistory(result)
   }, [interviewId, request])
 
+  async function finishAfterRecordingLimit() {
+    if (!interviewStartedRef.current || recordingLimitFinishRef.current) return
+    recordingLimitFinishRef.current = true
+    setBusy(true)
+    stopRecognition()
+    if (speechSupported) window.speechSynthesis.cancel()
+    try {
+      const result = await request(`/interviews/${encodeURIComponent(interviewId)}/finish`, {
+        method: 'POST',
+      })
+      interviewStartedRef.current = false
+      setFinalStatus(result.final_status)
+      setQuestion(null)
+      setPhase('finished')
+    } catch (finishError) {
+      setError(`Interview could not be ended after recording stopped: ${finishError.message}`)
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const fetchNextQuestion = useCallback(async () => {
     const nextQuestion = await request(
       `/interviews/${encodeURIComponent(interviewId)}/next-question`,
     )
+    let recordingErrorMessage = ''
+    if (!nextQuestion) {
+      try {
+        await stopRecordingAndUpload()
+      } catch (recordingError) {
+        recordingErrorMessage = `Interview recording upload failed: ${recordingError.message}`
+      }
+    }
     showQuestion(nextQuestion)
+    if (recordingErrorMessage) setError(recordingErrorMessage)
     await loadHistory()
-  }, [interviewId, loadHistory, request, showQuestion])
+  }, [interviewId, loadHistory, request, showQuestion, stopRecordingAndUpload])
+
+  const stopRecognition = useCallback(() => {
+    recognitionRef.current?.stop()
+    recognitionRef.current = null
+    setRecognizing(false)
+    setInterimTranscript('')
+  }, [])
+
+  const startQuestionTimer = useCallback(
+    async (questionId) => {
+      if (timerStartingId.current === questionId) return
+      timerStartingId.current = questionId
+      setTimerStarting(true)
+      setSpeechMessage('')
+      try {
+        const timer = await request(
+          `/interviews/${encodeURIComponent(interviewId)}/questions/${questionId}/start-timer`,
+          { method: 'POST' },
+        )
+        timerStartedQuestionId.current = questionId
+        setQuestion((current) =>
+          current?.id === questionId ? { ...current, deadline_at: timer.deadline_at } : current,
+        )
+        setRemainingSeconds(
+          Math.max(0, Math.ceil((Date.parse(timer.deadline_at) - Date.now()) / 1000)),
+        )
+      } catch (requestError) {
+        setError(requestError.message)
+      } finally {
+        timerStartingId.current = null
+        setTimerStarting(false)
+      }
+    },
+    [interviewId, request],
+  )
+
+  const questionId = question?.id
+  const questionText = question?.text
 
   useEffect(() => {
-    if (phase !== 'interview' || !question) return undefined
+    if (phase !== 'interview' || !questionId || !questionText) return undefined
+
+    if (!speechSupported) return undefined
+
+    window.speechSynthesis.cancel()
+    const utterance = new SpeechSynthesisUtterance(questionText)
+    utterance.onend = () => {
+      void startQuestionTimer(questionId)
+    }
+    utterance.onerror = () => {
+      if (timerStartedQuestionId.current !== questionId) {
+        setSpeechMessage('Question audio could not play. Start the timer when ready.')
+      }
+    }
+    window.speechSynthesis.speak(utterance)
+
+    return () => {
+      utterance.onend = null
+      utterance.onerror = null
+      window.speechSynthesis.cancel()
+    }
+  }, [phase, questionId, questionText, speechSupported, startQuestionTimer])
+
+  useEffect(() => {
+    if (phase !== 'interview' || !question?.deadline_at) return undefined
 
     const updateTimer = () => {
       const seconds = Math.max(0, Math.ceil((Date.parse(question.deadline_at) - Date.now()) / 1000))
       setRemainingSeconds(seconds)
       if (seconds === 0 && expiredQuestionId.current !== question.id) {
         expiredQuestionId.current = question.id
+        stopRecognition()
         setBusy(true)
         setError('Time expired. Moving to the next question.')
         void fetchNextQuestion()
@@ -118,18 +451,44 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
 
     const intervalId = window.setInterval(updateTimer, 250)
     return () => window.clearInterval(intervalId)
-  }, [fetchNextQuestion, phase, question])
+  }, [fetchNextQuestion, phase, question, stopRecognition])
 
   async function startInterview() {
+    if (!recordingConsent) {
+      setError('Consent to the required interview recording before starting.')
+      return
+    }
     setBusy(true)
     setError('')
     try {
+      await startInterviewRecording()
       const result = await request(`/interviews/${encodeURIComponent(interviewId)}/start`, {
         method: 'POST',
       })
+      if (!result.question) {
+        await stopRecordingAndUpload(false)
+        showQuestion(null, result.final_status)
+        await loadHistory()
+        return
+      }
+      interviewStartedRef.current = true
+      recordingWasStartedRef.current = true
+      recordingTimerRef.current = window.setTimeout(() => {
+        void stopRecordingAndUpload(true, 'hour-limit')
+          .catch((recordingError) =>
+            setError(`Interview recording upload failed: ${recordingError.message}`),
+          )
+          .finally(() => finishAfterRecordingLimit())
+      }, MAX_RECORDING_DURATION_MS)
       showQuestion(result.question, result.final_status)
       await loadHistory()
     } catch (requestError) {
+      interviewStartedRef.current = false
+      try {
+        await stopRecordingAndUpload(false)
+      } catch {
+        // Keep the original interview start error.
+      }
       setError(requestError.message)
     } finally {
       setBusy(false)
@@ -138,8 +497,10 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
 
   async function submitAnswer(event) {
     event.preventDefault()
-    if (!question || !answer.trim() || busy) return
+    const transcript = answerTextRef.current.trim()
+    if (!question || !transcript || busy || !question.deadline_at) return
 
+    stopRecognition()
     setBusy(true)
     setError('')
     try {
@@ -147,7 +508,7 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
         method: 'POST',
         body: JSON.stringify({
           question_id: question.id,
-          text: answer.trim(),
+          text: transcript,
         }),
       })
       await fetchNextQuestion()
@@ -170,11 +531,14 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
   async function finishInterview() {
     if (busy) return
     setBusy(true)
+    stopRecognition()
     setError('')
     try {
+      await stopRecordingAndUpload()
       const result = await request(`/interviews/${encodeURIComponent(interviewId)}/finish`, {
         method: 'POST',
       })
+      interviewStartedRef.current = false
       setFinalStatus(result.final_status)
       setQuestion(null)
       setPhase('finished')
@@ -186,14 +550,50 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
     }
   }
 
-  function readQuestionAloud() {
-    if (!speechSupported || !question) return
-    window.speechSynthesis.cancel()
-    window.speechSynthesis.speak(new SpeechSynthesisUtterance(question.text))
+  function startDictation() {
+    if (!recognitionConstructor || !question?.deadline_at || busy) return
+    const recognition = new recognitionConstructor()
+    recognition.lang = 'en-US'
+    recognition.continuous = true
+    recognition.interimResults = true
+    recognition.onresult = (event) => {
+      let finalTranscript = ''
+      let interim = ''
+      for (let index = event.resultIndex; index < event.results.length; index += 1) {
+        const result = event.results[index]
+        if (result.isFinal) finalTranscript += result[0].transcript
+        else interim += result[0].transcript
+      }
+      if (finalTranscript) {
+        answerTextRef.current = `${answerTextRef.current}${finalTranscript}`
+        setAnswer(answerTextRef.current)
+      }
+      setInterimTranscript(interim)
+    }
+    recognition.onerror = (event) => {
+      setRecognizing(false)
+      setInterimTranscript('')
+      setError(`Speech recognition error: ${event.error}`)
+    }
+    recognition.onend = () => {
+      setRecognizing(false)
+      setInterimTranscript('')
+      if (recognitionRef.current === recognition) recognitionRef.current = null
+    }
+    recognitionRef.current = recognition
+    try {
+      recognition.start()
+      setRecognizing(true)
+      setError('')
+    } catch (recognitionError) {
+      recognitionRef.current = null
+      setError(recognitionError.message || 'Speech recognition could not be started.')
+    }
   }
 
   useEffect(
     () => () => {
+      recognitionRef.current?.abort()
       if (speechSupported) window.speechSynthesis.cancel()
     },
     [speechSupported],
@@ -203,13 +603,21 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
     remainingSeconds % 60,
   ).padStart(2, '0')}`
 
+  function signOutCandidate() {
+    if (interviewStartedRef.current) {
+      void finishInterview()
+      return
+    }
+    onSignOut()
+  }
+
   return (
     <main className="candidate-shell">
       <header className="candidate-header">
         <div className="brand">
           <span className="brand-mark">AI</span> Interview
         </div>
-        <button className="logout" type="button" onClick={onSignOut}>
+        <button className="logout" type="button" onClick={signOutCandidate}>
           Sign out
         </button>
       </header>
@@ -231,11 +639,31 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
             <li>
               When time expires, your answer is recorded as unanswered and the interview advances.
             </li>
-            <li>Write a clear, specific answer, then choose Submit answer.</li>
-            <li>You can listen to each question using text-to-speech.</li>
+            <li>Listen to each question, then dictate your answer using your microphone.</li>
+            <li>Speech recognition requires a supported browser and microphone permission.</li>
+            <li>
+              Video and audio are recorded at low quality and stored securely; recordings are capped
+              at 10 MiB and one hour.
+            </li>
             <li>Choosing Finish interview ends the interview early.</li>
           </ul>
-          <button className="primary" type="button" disabled={busy} onClick={startInterview}>
+          <label className="recording-consent">
+            <input
+              type="checkbox"
+              checked={recordingConsent}
+              onChange={(event) => setRecordingConsent(event.target.checked)}
+            />
+            <span>
+              I consent to the video and audio recording of this interview. Recording is required to
+              continue.
+            </span>
+          </label>
+          <button
+            className="primary"
+            type="button"
+            disabled={busy || !recordingConsent}
+            onClick={startInterview}
+          >
             {busy ? 'Starting…' : 'Start interview'}
           </button>
         </section>
@@ -251,7 +679,7 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
                   : `${question.skill} · Level ${question.difficulty} of 4`}
               </p>
               <div
-                className={`interview-timer${remainingSeconds <= 10 ? ' urgent' : ''}`}
+                className={`interview-timer${question.deadline_at && remainingSeconds <= 10 ? ' urgent' : ''}`}
                 role="timer"
                 aria-live="off"
               >
@@ -259,31 +687,98 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
               </div>
             </div>
             <h1 className="interview-question">{question.text}</h1>
+            <p className="recording-indicator" role="status">
+              {recordingStatus === 'recording'
+                ? `Recording video and audio · ${(recordingBytes / (1024 * 1024)).toFixed(2)} MiB`
+                : recordingStatus === 'uploading'
+                  ? 'Uploading secure interview recording…'
+                  : recordingStatus === 'uploaded'
+                    ? 'Interview recording securely saved.'
+                    : recordingStatus === 'error'
+                      ? 'Recording upload needs attention before you can finish.'
+                      : ''}
+            </p>
             <div className="interview-controls">
-              <span className="muted">Time remaining</span>
-              {speechSupported && (
+              <span className="muted">
+                {question.deadline_at
+                  ? 'Time remaining'
+                  : 'Timer starts after the question is read'}
+              </span>
+              {question.deadline_at && speechSupported && (
                 <button
                   className="action-button"
                   type="button"
-                  disabled={busy}
-                  onClick={readQuestionAloud}
+                  disabled={busy || timerStarting}
+                  onClick={() => {
+                    window.speechSynthesis.cancel()
+                    const utterance = new SpeechSynthesisUtterance(question.text)
+                    window.speechSynthesis.speak(utterance)
+                  }}
                 >
                   Read question aloud
                 </button>
               )}
             </div>
+            {!question.deadline_at && (
+              <div className="speech-start-control">
+                <p className="muted" role="status">
+                  {speechMessage ||
+                    (!speechSupported
+                      ? 'Automatic question audio is unavailable. Start the timer when ready.'
+                      : 'The one-minute timer starts when the question finishes playing.')}
+                </p>
+                {(!speechSupported || speechMessage) && (
+                  <button
+                    className="secondary"
+                    type="button"
+                    disabled={busy || timerStarting}
+                    onClick={() => {
+                      if (speechSupported) window.speechSynthesis.cancel()
+                      void startQuestionTimer(question.id)
+                    }}
+                  >
+                    {timerStarting ? 'Starting timer…' : 'Start timer now'}
+                  </button>
+                )}
+              </div>
+            )}
             <form className="candidate-answer-form" onSubmit={submitAnswer}>
-              <label htmlFor="candidate-answer">Your answer</label>
+              <label htmlFor="candidate-answer">Your dictated answer</label>
               <textarea
                 id="candidate-answer"
                 rows={7}
                 value={answer}
-                onChange={(event) => setAnswer(event.target.value)}
-                placeholder="Type your answer here…"
-                disabled={busy || remainingSeconds === 0}
-                required
+                readOnly
+                placeholder="Your spoken answer will appear here…"
+                aria-describedby="dictation-status"
               />
+              {interimTranscript && (
+                <p className="muted" aria-live="polite">
+                  Hearing: {interimTranscript}
+                </p>
+              )}
+              <p id="dictation-status" className="muted" role="status">
+                {!recognitionConstructor
+                  ? 'Speech-to-text is not supported in this browser.'
+                  : !question.deadline_at
+                    ? 'Start the timer to enable dictation.'
+                    : recognizing
+                      ? 'Listening… speak clearly into your microphone.'
+                      : 'Select Start speaking, then allow microphone access.'}
+              </p>
               <div className="candidate-answer-actions">
+                {recognitionConstructor && (
+                  <button
+                    className="action-button"
+                    type="button"
+                    disabled={
+                      busy || !question.deadline_at || remainingSeconds === 0 || timerStarting
+                    }
+                    onClick={recognizing ? stopRecognition : startDictation}
+                  >
+                    {recognizing ? 'Stop speaking' : 'Start speaking'}
+                  </button>
+                )}
                 <button
                   className="action-button danger"
                   type="button"
@@ -295,7 +790,13 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
                 <button
                   className="primary"
                   type="submit"
-                  disabled={busy || remainingSeconds === 0 || !answer.trim()}
+                  disabled={
+                    busy ||
+                    !question.deadline_at ||
+                    remainingSeconds === 0 ||
+                    recognizing ||
+                    !answer.trim()
+                  }
                 >
                   {busy ? 'Submitting…' : 'Submit answer'}
                 </button>
@@ -345,7 +846,26 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
               ? 'Your interview is complete. You may now sign out.'
               : 'Your interview ended before all questions were completed.'}
           </p>
-          <button className="secondary" type="button" onClick={onSignOut}>
+          {recordingStatus === 'error' && (
+            <button
+              className="primary"
+              type="button"
+              disabled={busy}
+              onClick={() =>
+                void stopRecordingAndUpload().catch((recordingError) =>
+                  setError(`Interview recording upload failed: ${recordingError.message}`),
+                )
+              }
+            >
+              Retry recording upload
+            </button>
+          )}
+          <button
+            className="secondary"
+            type="button"
+            disabled={recordingWasStartedRef.current && recordingStatus !== 'uploaded'}
+            onClick={onSignOut}
+          >
             Sign out
           </button>
         </section>
@@ -355,16 +875,22 @@ function CandidateInterview({ token, interviewId, onSignOut }) {
 }
 
 function App() {
-  const [token, setToken] = useState(() => localStorage.getItem('admin_token') || '')
+  const inviteInterviewId = new URLSearchParams(window.location.search).get('interview_id') || ''
+  const [token, setToken] = useState(() =>
+    inviteInterviewId ? '' : localStorage.getItem('admin_token') || '',
+  )
   const [candidateToken, setCandidateToken] = useState(
-    () => localStorage.getItem('candidate_token') || '',
+    () => (inviteInterviewId ? '' : localStorage.getItem('candidate_token')) || '',
   )
   const [candidateInterviewId, setCandidateInterviewId] = useState(
-    () => localStorage.getItem('candidate_interview_id') || '',
+    () => (inviteInterviewId ? '' : localStorage.getItem('candidate_interview_id')) || '',
   )
-  const [authMode, setAuthMode] = useState('admin')
+  const [authMode, setAuthMode] = useState(() => (inviteInterviewId ? 'candidate' : 'admin'))
   const [login, setLogin] = useState({ email: '', password: '' })
-  const [candidateJoin, setCandidateJoin] = useState({ interview_id: '', password: '' })
+  const [candidateJoin, setCandidateJoin] = useState({
+    interview_id: inviteInterviewId,
+    password: '',
+  })
   const [events, setEvents] = useState([])
   const [selectedEventId, setSelectedEventId] = useState('')
   const [subEvents, setSubEvents] = useState([])
@@ -390,6 +916,7 @@ function App() {
   const [editDraft, setEditDraft] = useState(/** @type {EditDraft} */ ({}))
   const [scoreDetails, setScoreDetails] = useState(null)
   const [resumePreview, setResumePreview] = useState(null)
+  const [recordingPreview, setRecordingPreview] = useState(null)
 
   useEffect(() => {
     if (!toast) return undefined
@@ -482,6 +1009,16 @@ function App() {
     } finally {
       setLoadingTask('')
       setLoadingTarget('')
+    }
+  }
+
+  async function copyInterviewLink(person) {
+    const link = `${window.location.origin}/?interview_id=${encodeURIComponent(person.interview_id)}`
+    try {
+      await navigator.clipboard.writeText(link)
+      showToast('success', 'Interview link copied.')
+    } catch {
+      showToast('error', 'Could not copy the interview link. Use the visible link instead.')
     }
   }
 
@@ -844,6 +1381,26 @@ function App() {
     }
   }
 
+  async function viewInterviewRecording(person) {
+    setToast(null)
+    setLoadingTask('Loading interview recording')
+    setLoadingTarget(`recording:${person.id}`)
+    try {
+      const result = await api(`/candidates/${person.id}/recording`, { headers })
+      setRecordingPreview({
+        candidateName: person.name,
+        signedUrl: result.signed_url,
+        expiresIn: result.expires_in,
+        fileSize: result.file_size,
+      })
+    } catch (requestError) {
+      showToast('error', requestError.message)
+    } finally {
+      setLoadingTask('')
+      setLoadingTarget('')
+    }
+  }
+
   if (candidateToken && candidateInterviewId) {
     return (
       <CandidateInterview
@@ -891,17 +1448,23 @@ function App() {
               </>
             ) : (
               <>
-                <label>
-                  Interview ID
-                  <input
-                    value={candidateJoin.interview_id}
-                    onChange={(event) =>
-                      setCandidateJoin({ ...candidateJoin, interview_id: event.target.value })
-                    }
-                    autoComplete="username"
-                    required
-                  />
-                </label>
+                {inviteInterviewId ? (
+                  <p className="muted">
+                    Interview ID: <strong>{inviteInterviewId}</strong>
+                  </p>
+                ) : (
+                  <label>
+                    Interview ID
+                    <input
+                      value={candidateJoin.interview_id}
+                      onChange={(event) =>
+                        setCandidateJoin({ ...candidateJoin, interview_id: event.target.value })
+                      }
+                      autoComplete="username"
+                      required
+                    />
+                  </label>
+                )}
                 <label>
                   Interview password
                   <input
@@ -1278,6 +1841,7 @@ function App() {
                       <th>Resume score</th>
                       <th>Skills</th>
                       <th>Resume</th>
+                      <th>Interview link</th>
                       <th>Actions</th>
                     </tr>
                   </thead>
@@ -1331,7 +1895,44 @@ function App() {
                           </label>
                         </td>
                         <td>
+                          {person.status === 'shortlisted' ? (
+                            <div className="interview-link-actions">
+                              <a
+                                href={`/?interview_id=${encodeURIComponent(person.interview_id)}`}
+                                target="_blank"
+                                rel="noreferrer"
+                              >
+                                Open link
+                              </a>
+                              <button
+                                className="action-button"
+                                type="button"
+                                onClick={() => void copyInterviewLink(person)}
+                              >
+                                Copy link
+                              </button>
+                            </div>
+                          ) : (
+                            <span className="muted">Available after shortlisting</span>
+                          )}
+                        </td>
+                        <td>
                           <div className="item-actions">
+                            <button
+                              className="action-button"
+                              type="button"
+                              disabled={pendingRequests > 0 || !person.recording_available}
+                              onClick={() => viewInterviewRecording(person)}
+                            >
+                              {loadingTarget === `recording:${person.id}` ? (
+                                <span className="button-loader">
+                                  <span className="loading-spinner" />
+                                  Loading…
+                                </span>
+                              ) : (
+                                'View recording'
+                              )}
+                            </button>
                             <button
                               className="action-button"
                               type="button"
@@ -1507,6 +2108,50 @@ function App() {
                   Secure preview link expires in {Math.ceil(resumePreview.expiresIn / 60)} minutes.
                 </span>
                 <a href={resumePreview.signedUrl} target="_blank" rel="noreferrer">
+                  Open in new tab
+                </a>
+              </footer>
+            </section>
+          </div>
+        )}
+        {recordingPreview && (
+          <div className="modal-backdrop" onMouseDown={() => setRecordingPreview(null)}>
+            <section
+              className="edit-modal recording-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="recording-preview-title"
+              onMouseDown={(event) => event.stopPropagation()}
+            >
+              <header className="resume-modal-header">
+                <div>
+                  <h2 id="recording-preview-title">Interview recording</h2>
+                  <p>{recordingPreview.candidateName}</p>
+                </div>
+                <button
+                  className="action-button"
+                  type="button"
+                  aria-label="Close interview recording"
+                  onClick={() => setRecordingPreview(null)}
+                >
+                  Close
+                </button>
+              </header>
+              <video
+                className="interview-recording-player"
+                src={recordingPreview.signedUrl}
+                controls
+                playsInline
+                preload="metadata"
+              >
+                Your browser cannot play this interview recording.
+              </video>
+              <footer className="resume-modal-footer">
+                <span>
+                  {(recordingPreview.fileSize / (1024 * 1024)).toFixed(2)} MiB · Secure link expires
+                  in {Math.ceil(recordingPreview.expiresIn / 60)} minutes.
+                </span>
+                <a href={recordingPreview.signedUrl} target="_blank" rel="noreferrer">
                   Open in new tab
                 </a>
               </footer>
