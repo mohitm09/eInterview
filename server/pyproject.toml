@@ -18,6 +18,7 @@ dependencies = [
     "pypdf>=6.0.0",
     "sqlalchemy>=2.0.0",
     "uvicorn[standard]>=0.34.0",
+    "reportlab>=5.2.0",
 ]
 
 [dependency-groups]

@@ -1,13 +1,19 @@
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from pathlib import Path
 from secrets import token_hex
 import mimetypes
 from fastapi import Depends, FastAPI, File, HTTPException, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 import httpx
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
+from reportlab.lib.pagesizes import letter
+from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.lib.units import inch
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
 
 from auth import (
     AdminLoginRequest,
@@ -337,7 +343,34 @@ class InterviewHistoryItem(BaseModel):
     difficulty: int
     question_text: str
     answer_text: str | None = None
+    score: float | None = None
+    justification: str | None = None
     time_taken: int | None = None
+
+
+class InterviewReportItem(BaseModel):
+    question_id: int
+    skill: str
+    difficulty: int
+    question_text: str
+    answer_text: str | None = None
+    score: float | None = None
+    justification: str | None = None
+    time_taken: int | None = None
+
+
+class InterviewReportResponse(BaseModel):
+    interview_id: int
+    interview_identifier: str
+    candidate_name: str
+    candidate_email: str
+    role_title: str | None = None
+    resume_score: float | None = None
+    total_score: float | None = None
+    final_status: str
+    started_at: datetime | None = None
+    ended_at: datetime | None = None
+    questions: list[InterviewReportItem]
 
 
 class ResumeDownloadResponse(BaseModel):
@@ -355,6 +388,23 @@ class InterviewRecordingDownloadResponse(BaseModel):
     expires_in: int
     file_size: int
     content_type: str
+
+
+class PastInterviewResponse(BaseModel):
+    interview_id: int
+    interview_identifier: str
+    assignment_id: int
+    candidate_name: str
+    candidate_email: str
+    event_id: int
+    event_name: str
+    sub_event_id: int | None = None
+    sub_event_title: str | None = None
+    resume_score: float | None = None
+    total_score: float | None = None
+    final_status: str
+    started_at: datetime | None = None
+    ended_at: datetime | None = None
 
 
 def get_admin(db: Session, principal: Principal) -> Admin:
@@ -853,6 +903,71 @@ def rank_candidates(
         ),
         reverse=True,
     )
+
+
+@app.get(
+    "/admin/interviews",
+    response_model=list[PastInterviewResponse],
+)
+def list_admin_interviews(
+    event_id: int | None = None,
+    sub_event_id: int | None = None,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_admin),
+):
+    admin = get_admin(db, principal)
+    statement = (
+        select(
+            Interview,
+            CandidateAssignment,
+            Candidate,
+            Event,
+            SubEvent,
+        )
+        .join(
+            CandidateAssignment,
+            CandidateAssignment.id == Interview.candidate_assignment_id,
+        )
+        .join(Candidate, Candidate.id == CandidateAssignment.candidate_id)
+        .join(Event, Event.id == CandidateAssignment.event_id)
+        .outerjoin(SubEvent, SubEvent.id == CandidateAssignment.sub_event_id)
+        .where(
+            Candidate.org_id == admin.org_id,
+            Interview.started_at.is_not(None),
+        )
+    )
+    if event_id is not None:
+        get_org_event(db, event_id, admin)
+        statement = statement.where(CandidateAssignment.event_id == event_id)
+    if sub_event_id is not None:
+        sub_event = get_org_sub_event(db, sub_event_id, admin)
+        if event_id is not None and sub_event.event_id != event_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Sub-event does not belong to this event",
+            )
+        statement = statement.where(CandidateAssignment.sub_event_id == sub_event_id)
+
+    records = db.execute(statement.order_by(Interview.started_at.desc())).all()
+    return [
+        PastInterviewResponse(
+            interview_id=interview.id,
+            interview_identifier=assignment.interview_id,
+            assignment_id=assignment.id,
+            candidate_name=candidate.name,
+            candidate_email=candidate.email,
+            event_id=event.id,
+            event_name=event.name,
+            sub_event_id=assignment.sub_event_id,
+            sub_event_title=sub_event.title if sub_event is not None else None,
+            resume_score=assignment.resume_score,
+            total_score=interview.total_score,
+            final_status=interview.final_status or "incomplete",
+            started_at=interview.started_at,
+            ended_at=interview.ended_at,
+        )
+        for interview, assignment, candidate, event, sub_event in records
+    ]
 
 
 @app.get("/candidates/{assignment_id}", response_model=CandidateResponse)
@@ -1725,6 +1840,8 @@ def interview_history(
             difficulty=question.difficulty,
             question_text=question.text,
             answer_text=answer.text if answer is not None else None,
+            score=answer.score if answer is not None else None,
+            justification=answer.justification if answer is not None else None,
             time_taken=answer.time_taken if answer is not None else None,
         )
         for question, answer in records
@@ -1904,4 +2021,213 @@ def finish_interview(
         interview_id=interview.id,
         ended_at=interview.ended_at or datetime.now(),
         final_status=interview.final_status or "incomplete",
+    )
+
+
+def build_interview_report(
+    db: Session,
+    assignment: CandidateAssignment,
+    interview: Interview,
+) -> InterviewReportResponse:
+    candidate = db.get(Candidate, assignment.candidate_id)
+    sub_event = (
+        db.get(SubEvent, assignment.sub_event_id)
+        if assignment.sub_event_id is not None
+        else None
+    )
+    records = db.execute(
+        select(Question, Answer)
+        .outerjoin(Answer, Answer.question_id == Question.id)
+        .where(Question.interview_id == interview.id)
+        .order_by(Question.id)
+    ).all()
+    questions = [
+        InterviewReportItem(
+            question_id=question.id,
+            skill=question.skill,
+            difficulty=question.difficulty,
+            question_text=question.text,
+            answer_text=answer.text if answer is not None else None,
+            score=answer.score if answer is not None else None,
+            justification=answer.justification if answer is not None else None,
+            time_taken=answer.time_taken if answer is not None else None,
+        )
+        for question, answer in records
+    ]
+    return InterviewReportResponse(
+        interview_id=interview.id,
+        interview_identifier=assignment.interview_id,
+        candidate_name=candidate.name if candidate is not None else "Unknown candidate",
+        candidate_email=candidate.email if candidate is not None else "",
+        role_title=sub_event.title if sub_event is not None else None,
+        resume_score=assignment.resume_score,
+        total_score=interview.total_score,
+        final_status=interview.final_status or "incomplete",
+        started_at=interview.started_at,
+        ended_at=interview.ended_at,
+        questions=questions,
+    )
+
+
+def build_interview_report_pdf(report: InterviewReportResponse) -> BytesIO:
+    buffer = BytesIO()
+    document = SimpleDocTemplate(
+        buffer,
+        pagesize=letter,
+        rightMargin=54,
+        leftMargin=54,
+        topMargin=54,
+        bottomMargin=54,
+        title=f"Interview Report - {report.candidate_name}",
+    )
+    styles = getSampleStyleSheet()
+    story = [
+        Paragraph("AI Interview Report Card", styles["Title"]),
+        Spacer(1, 0.15 * inch),
+        Paragraph(f"<b>Candidate:</b> {report.candidate_name}", styles["Normal"]),
+        Paragraph(f"<b>Email:</b> {report.candidate_email}", styles["Normal"]),
+        Paragraph(
+            f"<b>Role:</b> {report.role_title or 'Not assigned'}", styles["Normal"]
+        ),
+        Paragraph(
+            f"<b>Interview ID:</b> {report.interview_identifier}", styles["Normal"]
+        ),
+        Paragraph(f"<b>Status:</b> {report.final_status}", styles["Normal"]),
+        Paragraph(
+            f"<b>Resume score:</b> {report.resume_score:.1f}%"
+            if report.resume_score is not None
+            else "<b>Resume score:</b> Not scored",
+            styles["Normal"],
+        ),
+        Paragraph(
+            f"<b>Interview score:</b> {report.total_score:.1f}"
+            if report.total_score is not None
+            else "<b>Interview score:</b> Not scored",
+            styles["Normal"],
+        ),
+        Spacer(1, 0.25 * inch),
+        Paragraph("Questions and answers", styles["Heading2"]),
+    ]
+    for index, item in enumerate(report.questions, start=1):
+        story.append(
+            Paragraph(
+                f"{index}. {item.skill} - Level {item.difficulty}", styles["Heading3"]
+            )
+        )
+        story.append(
+            Paragraph(f"<b>Question:</b> {item.question_text}", styles["Normal"])
+        )
+        story.append(
+            Paragraph(
+                f"<b>Answer:</b> {item.answer_text or 'No answer submitted'}",
+                styles["Normal"],
+            )
+        )
+        score_text = f"{item.score:.1f}" if item.score is not None else "Not scored"
+        story.append(Paragraph(f"<b>Score:</b> {score_text}", styles["Normal"]))
+        story.append(
+            Paragraph(
+                f"<b>Justification:</b> {item.justification or 'Not available'}",
+                styles["Normal"],
+            )
+        )
+        story.append(Spacer(1, 0.12 * inch))
+    document.build(story)
+    buffer.seek(0)
+    return buffer
+
+
+@app.get(
+    "/interviews/{interview_identifier}/report",
+    response_model=InterviewReportResponse,
+)
+def candidate_interview_report(
+    interview_identifier: str,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_candidate),
+):
+    assignment = resolve_candidate_interview_assignment(
+        interview_identifier,
+        principal,
+        db,
+    )
+    interview = db.scalar(
+        select(Interview).where(Interview.candidate_assignment_id == assignment.id)
+    )
+    if interview is None:
+        raise HTTPException(status_code=404, detail="Interview not found")
+    return build_interview_report(db, assignment, interview)
+
+
+@app.get(
+    "/candidates/{assignment_id}/report",
+    response_model=InterviewReportResponse,
+)
+def admin_interview_report(
+    assignment_id: int,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_admin),
+):
+    admin = get_admin(db, principal)
+    assignment = get_org_candidate_assignment(db, assignment_id, admin)
+    interview = db.scalar(
+        select(Interview).where(Interview.candidate_assignment_id == assignment.id)
+    )
+    if interview is None:
+        raise HTTPException(status_code=404, detail="Interview not found")
+    return build_interview_report(db, assignment, interview)
+
+
+@app.get("/interviews/{interview_identifier}/report.pdf")
+def candidate_interview_report_pdf(
+    interview_identifier: str,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_candidate),
+):
+    assignment = resolve_candidate_interview_assignment(
+        interview_identifier,
+        principal,
+        db,
+    )
+    interview = db.scalar(
+        select(Interview).where(Interview.candidate_assignment_id == assignment.id)
+    )
+    if interview is None:
+        raise HTTPException(status_code=404, detail="Interview not found")
+    report = build_interview_report(db, assignment, interview)
+    buffer = build_interview_report_pdf(report)
+    return StreamingResponse(
+        buffer,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": (
+                f'attachment; filename="interview-report-{assignment.interview_id}.pdf"'
+            )
+        },
+    )
+
+
+@app.get("/candidates/{assignment_id}/report.pdf")
+def admin_interview_report_pdf(
+    assignment_id: int,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_admin),
+):
+    admin = get_admin(db, principal)
+    assignment = get_org_candidate_assignment(db, assignment_id, admin)
+    interview = db.scalar(
+        select(Interview).where(Interview.candidate_assignment_id == assignment.id)
+    )
+    if interview is None:
+        raise HTTPException(status_code=404, detail="Interview not found")
+    report = build_interview_report(db, assignment, interview)
+    buffer = build_interview_report_pdf(report)
+    return StreamingResponse(
+        buffer,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": (
+                f'attachment; filename="interview-report-{assignment.interview_id}.pdf"'
+            )
+        },
     )

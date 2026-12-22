@@ -117,6 +117,61 @@ def admin_auth_headers():
     return {"Authorization": f"Bearer {create_access_token(str(admin_id), 'admin')}"}
 
 
+def test_admin_past_interviews_support_event_and_sub_event_filters():
+    start_interview()
+    with Session(engine) as db:
+        assignment = db.get(models.CandidateAssignment, candidate_assignment_id)
+        event_id = assignment.event_id
+        sub_event_id = assignment.sub_event_id
+
+    filtered = client.get(
+        "/admin/interviews",
+        params={"event_id": event_id, "sub_event_id": sub_event_id},
+        headers=admin_auth_headers(),
+    )
+    assert filtered.status_code == 200
+    assert len(filtered.json()) == 1
+    item = filtered.json()[0]
+    assert item["candidate_name"] == "Test Candidate"
+    assert item["assignment_id"] == candidate_assignment_id
+    assert item["interview_identifier"] == interview_id
+
+
+def test_interview_report_and_pdf_match_stored_answers():
+    question = start_interview()["question"]
+    answered = submit_answer(question["id"], text="A complete introduction.")
+    assert answered.status_code == 200
+
+    report = client.get(
+        f"/interviews/{interview_id}/report",
+        headers=candidate_headers,
+    )
+    assert report.status_code == 200
+    body = report.json()
+    assert body["candidate_name"] == "Test Candidate"
+    assert body["role_title"] == "Backend Engineer"
+    assert body["resume_score"] == 75.0
+    assert body["total_score"] == answered.json()["score"]
+    assert len(body["questions"]) == 1
+    assert body["questions"][0]["answer_text"] == "A complete introduction."
+    assert body["questions"][0]["score"] == answered.json()["score"]
+
+    admin_report = client.get(
+        f"/candidates/{candidate_assignment_id}/report",
+        headers=admin_auth_headers(),
+    )
+    assert admin_report.status_code == 200
+    assert admin_report.json()["candidate_name"] == "Test Candidate"
+
+    pdf = client.get(
+        f"/interviews/{interview_id}/report.pdf",
+        headers=candidate_headers,
+    )
+    assert pdf.status_code == 200
+    assert pdf.headers["content-type"] == "application/pdf"
+    assert pdf.content.startswith(b"%PDF")
+
+
 def test_question_timer_starts_only_after_explicit_request_and_is_idempotent():
     question = start_interview()["question"]
     assert question["deadline_at"] is None

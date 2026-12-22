@@ -393,6 +393,154 @@ button {
   margin-top: 8px;
 }
 
+.past-interviews-panel {
+  display: grid;
+  gap: 18px;
+}
+
+.past-interviews-header {
+  align-items: flex-end;
+}
+
+.past-interview-filter {
+  display: grid;
+  gap: 6px;
+  min-width: 220px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.interview-insights {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.interview-insights article {
+  display: grid;
+  gap: 5px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fff;
+}
+
+.interview-insights article span {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.interview-insights article strong {
+  font-size: 24px;
+  color: var(--ink);
+}
+
+.score-chart {
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fff;
+}
+
+.score-chart-row {
+  display: grid;
+  grid-template-columns: minmax(100px, 180px) 1fr 44px;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.score-chart-row > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.score-chart-track {
+  height: 9px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: #edf0f7;
+}
+
+.score-chart-bar {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #7c3aed, #3b82f6);
+}
+
+.chart-empty {
+  margin: 0;
+}
+
+.candidate-report-summary,
+.report-summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin: 20px 0;
+}
+
+.candidate-report-summary div,
+.report-summary div {
+  display: grid;
+  gap: 4px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fff;
+  text-align: left;
+}
+
+.candidate-report-summary div span,
+.report-summary div span {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.candidate-report-summary .secondary {
+  grid-column: 1 / -1;
+  justify-self: center;
+}
+
+.report-modal {
+  width: min(820px, calc(100vw - 32px));
+  max-height: calc(100vh - 40px);
+  overflow: auto;
+}
+
+.report-summary {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.report-question-list {
+  display: grid;
+  gap: 12px;
+}
+
+.report-question {
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fff;
+  text-align: left;
+}
+
+.report-question header {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.report-question p {
+  margin: 8px 0 0;
+  color: #374151;
+  line-height: 1.45;
+}
+
 label {
   display: grid;
   gap: 7px;
