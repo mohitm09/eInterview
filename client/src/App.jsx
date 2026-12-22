@@ -830,22 +830,8 @@ function CandidateInterview({ token, interviewId, candidateName, onSignOut }) {
               <span className="muted">
                 {question.deadline_at
                   ? 'Time remaining'
-                  : 'Timer starts after the question is read'}
+                  : 'Timer starts after the question is spoken'}
               </span>
-              {question.deadline_at && speechSupported && (
-                <button
-                  className="action-button"
-                  type="button"
-                  disabled={busy || timerStarting}
-                  onClick={() => {
-                    window.speechSynthesis.cancel()
-                    const utterance = new SpeechSynthesisUtterance(question.text)
-                    window.speechSynthesis.speak(utterance)
-                  }}
-                >
-                  Read question aloud
-                </button>
-              )}
             </div>
             {!question.deadline_at && (
               <div className="speech-start-control">
@@ -895,6 +881,19 @@ function CandidateInterview({ token, interviewId, candidateName, onSignOut }) {
                       : 'Your microphone starts automatically when the timer begins.'}
               </p>
               <div className="candidate-answer-actions">
+                <button
+                  className="action-button danger"
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    const confirmed = window.confirm(
+                      'Ending the interview will end your session, and you will not be able to take the interview again. Are you sure you want to end it?',
+                    )
+                    if (confirmed) void finishInterview()
+                  }}
+                >
+                  End interview
+                </button>
                 <button
                   className="primary"
                   type="submit"
