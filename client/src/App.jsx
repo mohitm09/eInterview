@@ -149,6 +149,7 @@ function CandidateInterview({ token, interviewId, candidateName, onSignOut }) {
   const [speechMessage, setSpeechMessage] = useState('')
   const [error, setError] = useState('')
   const [finalStatus, setFinalStatus] = useState('')
+  const [report, setReport] = useState(null)
   const expiredQuestionId = useRef(null)
   const timerStartingId = useRef(null)
   const timerStartedQuestionId = useRef(null)
@@ -413,6 +414,34 @@ function CandidateInterview({ token, interviewId, candidateName, onSignOut }) {
     const result = await request(`/interviews/${encodeURIComponent(interviewId)}/history`)
     setHistory(result)
   }, [interviewId, request])
+
+  const loadReport = useCallback(async () => {
+    const result = await request(`/interviews/${encodeURIComponent(interviewId)}/report`)
+    setReport(result)
+  }, [interviewId, request])
+
+  useEffect(() => {
+    if (phase === 'finished') void loadReport()
+  }, [loadReport, phase])
+
+  async function downloadReportPdf() {
+    try {
+      const response = await fetch(
+        `${API_URL}/interviews/${encodeURIComponent(interviewId)}/report.pdf`,
+        { headers: { Authorization: `Bearer ${token}` } },
+      )
+      if (!response.ok) throw new Error('Could not download the report PDF.')
+      const blob = await response.blob()
+      const url = window.URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = `interview-report-${interviewId}.pdf`
+      link.click()
+      window.URL.revokeObjectURL(url)
+    } catch (downloadError) {
+      setError(downloadError.message)
+    }
+  }
 
   async function finishAfterRecordingLimit() {
     if (!interviewStartedRef.current || recordingLimitFinishRef.current) return
@@ -949,6 +978,33 @@ function CandidateInterview({ token, interviewId, candidateName, onSignOut }) {
               ? 'Your interview is complete. You may now sign out.'
               : 'Your interview ended before all questions were completed.'}
           </p>
+          {report && (
+            <div className="candidate-report-summary" aria-label="Interview report summary">
+              <div>
+                <span>Interview score</span>
+                <strong>
+                  {typeof report.total_score === 'number'
+                    ? report.total_score.toFixed(1)
+                    : 'Pending'}
+                </strong>
+              </div>
+              <div>
+                <span>Resume score</span>
+                <strong>
+                  {typeof report.resume_score === 'number'
+                    ? `${report.resume_score.toFixed(1)}%`
+                    : 'Pending'}
+                </strong>
+              </div>
+              <div>
+                <span>Questions</span>
+                <strong>{report.questions.length}</strong>
+              </div>
+              <button className="secondary" type="button" onClick={() => void downloadReportPdf()}>
+                Download PDF report
+              </button>
+            </div>
+          )}
           {recordingStatus === 'error' && (
             <button
               className="primary"
@@ -977,6 +1033,180 @@ function CandidateInterview({ token, interviewId, candidateName, onSignOut }) {
   )
 }
 
+function SuperAdminDashboard({ token, onSignOut }) {
+  const [admins, setAdmins] = useState([])
+  const [form, setForm] = useState({ email: '', organization_name: '', password: '' })
+  const [error, setError] = useState('')
+  const [message, setMessage] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  const request = useCallback(
+    async (path, options = {}) => {
+      const response = await fetch(`${API_URL}${path}`, {
+        ...options,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          ...options.headers,
+        },
+      })
+      if (!response.ok) {
+        let detail = `Request failed (${response.status})`
+        try {
+          detail = (await response.json()).detail || detail
+        } catch {
+          // Keep the HTTP status message when the response is not JSON.
+        }
+        throw new Error(detail)
+      }
+      return response.status === 204 ? null : response.json()
+    },
+    [token],
+  )
+
+  const loadAdmins = useCallback(async () => {
+    try {
+      setAdmins(await request('/admin/admins'))
+      setError('')
+    } catch (requestError) {
+      setError(requestError.message)
+    }
+  }, [request])
+
+  useEffect(() => {
+    void loadAdmins()
+  }, [loadAdmins])
+
+  async function createAdmin(event) {
+    event.preventDefault()
+    setBusy(true)
+    setError('')
+    setMessage('')
+    try {
+      await request('/admin/admins', {
+        method: 'POST',
+        body: JSON.stringify(form),
+      })
+      setForm({ email: '', organization_name: '', password: '' })
+      setMessage('Admin created. Share the initial password securely.')
+      await loadAdmins()
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div>
+          <div className="brand">
+            <span className="brand-mark">AI</span> Interview
+          </div>
+          <nav>
+            <button className="nav-item active" type="button">
+              Admin accounts
+            </button>
+          </nav>
+        </div>
+        <button className="logout" type="button" onClick={onSignOut}>
+          Sign out
+        </button>
+      </aside>
+      <main className="workspace">
+        <header className="topbar">
+          <div>
+            <p className="eyebrow">Super admin</p>
+            <h1>Admin accounts</h1>
+          </div>
+        </header>
+        {error && (
+          <div className="toast error" role="alert">
+            {error}
+          </div>
+        )}
+        {message && (
+          <div className="toast success" role="status">
+            {message}
+          </div>
+        )}
+        <div className="dashboard-grid super-admin-grid">
+          <section className="panel">
+            <div className="panel-header">
+              <div>
+                <p className="eyebrow">Tenant setup</p>
+                <h2>Create admin</h2>
+              </div>
+            </div>
+            <form className="stacked-form" onSubmit={createAdmin}>
+              <label>
+                Admin email
+                <input
+                  type="email"
+                  value={form.email}
+                  onChange={(event) => setForm({ ...form, email: event.target.value })}
+                  required
+                />
+              </label>
+              <label>
+                Organization name
+                <input
+                  value={form.organization_name}
+                  onChange={(event) => setForm({ ...form, organization_name: event.target.value })}
+                  required
+                />
+              </label>
+              <label>
+                Initial password
+                <input
+                  type="password"
+                  value={form.password}
+                  onChange={(event) => setForm({ ...form, password: event.target.value })}
+                  minLength={12}
+                  autoComplete="new-password"
+                  required
+                />
+              </label>
+              <small className="form-hint">
+                Each admin receives a separate organization. They must add their own LLM model and
+                API key after signing in.
+              </small>
+              <button className="primary" type="submit" disabled={busy}>
+                {busy ? 'Creating…' : 'Create admin'}
+              </button>
+            </form>
+          </section>
+          <section className="panel">
+            <div className="panel-header">
+              <div>
+                <p className="eyebrow">Tenants</p>
+                <h2>Organizations</h2>
+              </div>
+              <span className="count">{admins.length}</span>
+            </div>
+            <div className="list">
+              {admins.map((admin) => (
+                <article className="list-item" key={admin.id}>
+                  <div className="list-item-heading">
+                    <strong>{admin.organization_name}</strong>
+                    <span className="status">
+                      {admin.llm_api_key_configured ? 'LLM ready' : 'LLM setup needed'}
+                    </span>
+                  </div>
+                  <p>{admin.email}</p>
+                  <small>{admin.llm_model || 'No model configured'}</small>
+                </article>
+              ))}
+              {!admins.length && <p className="empty">No tenant admins have been created.</p>}
+            </div>
+          </section>
+        </div>
+      </main>
+    </div>
+  )
+}
+
 function App() {
   const inviteInterviewId = new URLSearchParams(window.location.search).get('interview_id') || ''
   const [token, setToken] = useState(() =>
@@ -1001,6 +1231,8 @@ function App() {
   const [selectedEventId, setSelectedEventId] = useState('')
   const [subEvents, setSubEvents] = useState([])
   const [candidates, setCandidates] = useState([])
+  const [pastInterviews, setPastInterviews] = useState([])
+  const [pastInterviewSubEventId, setPastInterviewSubEventId] = useState('')
   const [knownCandidates, setKnownCandidates] = useState([])
   const [candidateDirectoryLoaded, setCandidateDirectoryLoaded] = useState(false)
   const [candidateMode, setCandidateMode] = useState('new')
@@ -1023,6 +1255,11 @@ function App() {
   const [scoreDetails, setScoreDetails] = useState(null)
   const [resumePreview, setResumePreview] = useState(null)
   const [recordingPreview, setRecordingPreview] = useState(null)
+  const [reportPreview, setReportPreview] = useState(null)
+  const [adminProfile, setAdminProfile] = useState(null)
+  const [organizationModel, setOrganizationModel] = useState('')
+  const [organizationApiKey, setOrganizationApiKey] = useState('')
+  const [savingOrganizationSettings, setSavingOrganizationSettings] = useState(false)
 
   useEffect(() => {
     if (!toast) return undefined
@@ -1044,6 +1281,16 @@ function App() {
   const availableCandidates = knownCandidates.filter(
     (profile) => !candidates.some((assignment) => assignment.candidate_id === profile.id),
   )
+  const completedPastInterviews = pastInterviews.filter(
+    (interview) => interview.final_status === 'completed',
+  )
+  const scoredPastInterviews = pastInterviews.filter(
+    (interview) => typeof interview.total_score === 'number',
+  )
+  const averageInterviewScore = scoredPastInterviews.length
+    ? scoredPastInterviews.reduce((total, interview) => total + (interview.total_score || 0), 0) /
+      scoredPastInterviews.length
+    : null
 
   const api = useCallback(async (path, options = {}) => {
     setPendingRequests((count) => count + 1)
@@ -1085,6 +1332,7 @@ function App() {
         body: JSON.stringify(login),
       })
       localStorage.setItem('admin_token', body.access_token)
+      setAdminProfile(null)
       setToken(body.access_token)
     } catch (requestError) {
       showToast('error', requestError.message)
@@ -1144,13 +1392,35 @@ function App() {
   const logout = useCallback(() => {
     localStorage.removeItem('admin_token')
     setToken('')
+    setAdminProfile(null)
     setEvents([])
     setSelectedEventId('')
     setKnownCandidates([])
     setCandidateDirectoryLoaded(false)
+    setPastInterviews([])
+    setPastInterviewSubEventId('')
     setScoreDetails(null)
     setResumePreview(null)
   }, [])
+
+  useEffect(() => {
+    if (!token || candidateToken) return undefined
+    let active = true
+    api('/auth/admin/me', { headers })
+      .then((profile) => {
+        if (!active) return
+        setAdminProfile(profile)
+        setOrganizationModel(profile.llm_model || '')
+      })
+      .catch((requestError) => {
+        if (!active) return
+        logout()
+        showToast('error', requestError.message)
+      })
+    return () => {
+      active = false
+    }
+  }, [api, candidateToken, headers, logout, token])
 
   const loadEvents = useCallback(async () => {
     try {
@@ -1181,6 +1451,23 @@ function App() {
     [api, headers],
   )
 
+  const loadPastInterviews = useCallback(
+    async (eventId, subEventId = '') => {
+      try {
+        const params = new URLSearchParams({ event_id: eventId })
+        if (subEventId) params.set('sub_event_id', subEventId)
+        setPastInterviews(
+          await api(`/admin/interviews?${params.toString()}`, {
+            headers,
+          }),
+        )
+      } catch (requestError) {
+        showToast('error', requestError.message)
+      }
+    },
+    [api, headers],
+  )
+
   const loadCandidateDirectory = useCallback(async () => {
     try {
       setKnownCandidates(await api('/candidates', { headers }))
@@ -1190,21 +1477,84 @@ function App() {
     }
   }, [api, headers])
 
-  useEffect(() => {
-    if (token && !candidateToken) void loadEvents()
-  }, [candidateToken, loadEvents, token])
+  async function saveOrganizationLLMSettings(event) {
+    event.preventDefault()
+    setSavingOrganizationSettings(true)
+    try {
+      const settings = await api('/admin/llm-settings', {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({
+          model: organizationModel,
+          api_key: organizationApiKey.trim() || null,
+        }),
+      })
+      setAdminProfile((profile) => ({
+        ...profile,
+        llm_model: settings.model,
+        llm_api_key_configured: settings.api_key_configured,
+      }))
+      setOrganizationApiKey('')
+      showToast('success', 'LLM settings saved.')
+    } catch (requestError) {
+      showToast('error', requestError.message)
+    } finally {
+      setSavingOrganizationSettings(false)
+    }
+  }
 
   useEffect(() => {
-    if (token && !candidateToken && selectedEventId) void loadEventDetails(selectedEventId)
-  }, [candidateToken, loadEventDetails, selectedEventId, token])
+    if (token && adminProfile && !candidateToken && !adminProfile.is_super_admin) {
+      void loadEvents()
+    }
+  }, [adminProfile, candidateToken, loadEvents, token])
 
   useEffect(() => {
-    if (!token || candidateToken || !selectedEventId) return undefined
+    if (
+      token &&
+      adminProfile &&
+      !adminProfile.is_super_admin &&
+      !candidateToken &&
+      selectedEventId
+    ) {
+      void loadEventDetails(selectedEventId)
+    }
+  }, [adminProfile, candidateToken, loadEventDetails, selectedEventId, token])
+
+  useEffect(() => {
+    if (
+      token &&
+      adminProfile &&
+      !adminProfile.is_super_admin &&
+      !candidateToken &&
+      selectedEventId
+    ) {
+      void loadPastInterviews(selectedEventId, pastInterviewSubEventId)
+    }
+  }, [
+    adminProfile,
+    candidateToken,
+    loadPastInterviews,
+    pastInterviewSubEventId,
+    selectedEventId,
+    token,
+  ])
+
+  useEffect(() => {
+    if (
+      !token ||
+      !adminProfile ||
+      adminProfile.is_super_admin ||
+      candidateToken ||
+      !selectedEventId
+    ) {
+      return undefined
+    }
     const intervalId = window.setInterval(() => {
       void loadEventDetails(selectedEventId)
     }, 10000)
     return () => window.clearInterval(intervalId)
-  }, [candidateToken, loadEventDetails, selectedEventId, token])
+  }, [adminProfile, candidateToken, loadEventDetails, selectedEventId, token])
 
   async function createEvent(event) {
     event.preventDefault()
@@ -1499,6 +1849,39 @@ function App() {
     }
   }
 
+  async function viewInterviewReport(person) {
+    setToast(null)
+    setLoadingTask('Loading report')
+    setLoadingTarget(`report:${person.id}`)
+    try {
+      const report = await api(`/candidates/${person.id}/report`, { headers })
+      setReportPreview({ candidateName: person.name, assignmentId: person.id, report })
+    } catch (requestError) {
+      showToast('error', requestError.message)
+    } finally {
+      setLoadingTask('')
+      setLoadingTarget('')
+    }
+  }
+
+  async function downloadAdminReportPdf(person) {
+    try {
+      const response = await fetch(`${API_URL}/candidates/${person.id}/report.pdf`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      if (!response.ok) throw new Error('Could not download the report PDF.')
+      const blob = await response.blob()
+      const url = window.URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = `interview-report-${person.interview_id}.pdf`
+      link.click()
+      window.URL.revokeObjectURL(url)
+    } catch (requestError) {
+      showToast('error', requestError.message)
+    }
+  }
+
   async function viewInterviewRecording(person) {
     setToast(null)
     setLoadingTask('Loading interview recording')
@@ -1650,6 +2033,20 @@ function App() {
     )
   }
 
+  if (!adminProfile) {
+    return (
+      <main className="login-page">
+        <p className="muted" role="status">
+          Loading your admin account…
+        </p>
+      </main>
+    )
+  }
+
+  if (adminProfile.is_super_admin) {
+    return <SuperAdminDashboard token={token} onSignOut={logout} />
+  }
+
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -1678,6 +2075,60 @@ function App() {
 
         <Toast toast={toast} onDismiss={() => setToast(null)} />
 
+        <section className="panel organization-llm-panel">
+          <div className="panel-header">
+            <div>
+              <p className="eyebrow">Organization settings</p>
+              <h2>AI model configuration</h2>
+            </div>
+            <span
+              className={`status ${adminProfile.llm_api_key_configured ? 'shortlisted' : 'pending'}`}
+            >
+              {adminProfile.llm_api_key_configured ? 'API key saved' : 'Setup required'}
+            </span>
+          </div>
+          <p className="muted">
+            Configure the model and provider API key for {adminProfile.organization_name}. The key
+            is encrypted at rest and never displayed after saving.
+          </p>
+          <form
+            className="inline-form organization-llm-form"
+            onSubmit={saveOrganizationLLMSettings}
+          >
+            <label>
+              Model
+              <input
+                value={organizationModel}
+                onChange={(event) => setOrganizationModel(event.target.value)}
+                placeholder="provider/model-name"
+                required
+              />
+            </label>
+            <label>
+              Provider API key
+              <input
+                type="password"
+                value={organizationApiKey}
+                onChange={(event) => setOrganizationApiKey(event.target.value)}
+                placeholder={
+                  adminProfile.llm_api_key_configured
+                    ? 'Leave blank to keep the saved key'
+                    : 'Enter your provider API key'
+                }
+                autoComplete="new-password"
+                required={!adminProfile.llm_api_key_configured}
+              />
+            </label>
+            <button
+              className="primary"
+              type="submit"
+              disabled={savingOrganizationSettings || pendingRequests > 0}
+            >
+              {savingOrganizationSettings ? 'Saving…' : 'Save LLM settings'}
+            </button>
+          </form>
+        </section>
+
         <section className="control-row">
           <label className="event-select">
             Active event
@@ -1688,6 +2139,8 @@ function App() {
                 setSelectedEventId(event.target.value)
                 setSubEvents([])
                 setCandidates([])
+                setPastInterviews([])
+                setPastInterviewSubEventId('')
               }}
             >
               <option value="">
@@ -1767,425 +2220,584 @@ function App() {
         </section>
 
         {selectedEventId && (
-          <div className="dashboard-grid">
-            <section className="panel">
-              <div className="panel-header">
+          <>
+            <section className="panel past-interviews-panel">
+              <div className="panel-header past-interviews-header">
                 <div>
-                  <p className="eyebrow">Roles</p>
-                  <h2>Sub-events</h2>
+                  <p className="eyebrow">Analytics</p>
+                  <h2>Past interviews</h2>
                 </div>
-                <span className="count">{subEvents.length}</span>
-              </div>
-              <form className="stacked-form" onSubmit={createSubEvent}>
-                <input
-                  value={subEvent.title}
-                  onChange={(event) => setSubEvent({ ...subEvent, title: event.target.value })}
-                  placeholder="Role title"
-                  required
-                />
-                <textarea
-                  value={subEvent.job_description}
-                  onChange={(event) =>
-                    setSubEvent({ ...subEvent, job_description: event.target.value })
-                  }
-                  placeholder="Job description"
-                  rows={4}
-                  required
-                />
-                <button className="secondary" type="submit" disabled={pendingRequests > 0}>
-                  {loadingTarget === 'subEvent:create' ? (
-                    <span className="button-loader">
-                      <span className="loading-spinner" />
-                      Creating…
-                    </span>
-                  ) : (
-                    'Add sub-event'
-                  )}
-                </button>
-              </form>
-              <div className="list">
-                {subEvents.map((role) => (
-                  <article className="list-item" key={role.id}>
-                    <div className="list-item-heading">
-                      <strong>{role.title}</strong>
-                      <div className="item-actions">
-                        <button
-                          className="action-button"
-                          type="button"
-                          disabled={pendingRequests > 0}
-                          onClick={() => startEditing('subEvent', role)}
-                        >
-                          {loadingTarget === `subEvent:${role.id}` &&
-                          loadingTask === 'Updating sub-event' ? (
-                            <span className="button-loader">
-                              <span className="loading-spinner" />
-                              Updating…
-                            </span>
-                          ) : (
-                            'Edit'
-                          )}
-                        </button>
-                        <button
-                          className="action-button danger"
-                          type="button"
-                          disabled={pendingRequests > 0}
-                          onClick={() => deleteItem('subEvent', role)}
-                        >
-                          {loadingTarget === `subEvent:${role.id}` &&
-                          loadingTask === 'Deleting sub-event' ? (
-                            <span className="button-loader">
-                              <span className="loading-spinner" />
-                              Deleting…
-                            </span>
-                          ) : (
-                            'Delete'
-                          )}
-                        </button>
-                      </div>
-                    </div>
-                    <p>{role.job_description}</p>
-                  </article>
-                ))}
-                {!subEvents.length && (
-                  <p className="empty">
-                    {pendingRequests > 0 ? (
-                      <span className="button-loader">
-                        <span className="loading-spinner" />
-                        Loading sub-events…
-                      </span>
-                    ) : (
-                      'No sub-events yet.'
-                    )}
-                  </p>
-                )}
-              </div>
-            </section>
-
-            <section className="panel">
-              <div className="panel-header">
-                <div>
-                  <p className="eyebrow">Talent</p>
-                  <h2>Candidates</h2>
-                </div>
-                <span className="count">{candidates.length}</span>
-              </div>
-              <form className="stacked-form candidate-form" onSubmit={createCandidate}>
-                <select
-                  aria-label="Candidate action"
-                  value={candidateMode}
-                  onChange={(event) => {
-                    const mode = event.target.value
-                    setCandidateMode(mode)
-                    if (mode === 'existing' && !candidateDirectoryLoaded) {
-                      void loadCandidateDirectory()
-                    }
-                  }}
-                >
-                  <option value="new">Create new candidate</option>
-                  <option
-                    value="existing"
-                    disabled={candidateDirectoryLoaded && !availableCandidates.length}
-                  >
-                    Select existing candidate
-                  </option>
-                </select>
-                {candidateMode === 'existing' ? (
+                <label className="past-interview-filter">
+                  <span>Sub-event</span>
                   <select
-                    aria-label="Existing candidate"
-                    value={candidate.candidate_id}
-                    onChange={(event) =>
-                      setCandidate({ ...candidate, candidate_id: event.target.value })
-                    }
-                    required
+                    value={pastInterviewSubEventId}
+                    onChange={(event) => setPastInterviewSubEventId(event.target.value)}
                   >
-                    <option value="">
-                      {pendingRequests > 0 && !candidateDirectoryLoaded
-                        ? 'Loading candidates…'
-                        : 'Choose a candidate'}
-                    </option>
-                    {availableCandidates.map((profile) => (
-                      <option key={profile.id} value={profile.id}>
-                        {profile.name} — {profile.email}
+                    <option value="">All sub-events</option>
+                    {subEvents.map((role) => (
+                      <option key={role.id} value={String(role.id)}>
+                        {role.title}
                       </option>
                     ))}
                   </select>
-                ) : (
-                  <>
-                    <input
-                      value={candidate.name}
-                      onChange={(event) => setCandidate({ ...candidate, name: event.target.value })}
-                      placeholder="Candidate name"
-                      required
-                    />
-                    <input
-                      type="email"
-                      value={candidate.email}
-                      onChange={(event) =>
-                        setCandidate({ ...candidate, email: event.target.value })
-                      }
-                      placeholder="Email"
-                      required
-                    />
-                    <input
-                      value={candidate.phone}
-                      onChange={(event) =>
-                        setCandidate({ ...candidate, phone: event.target.value })
-                      }
-                      placeholder="Phone"
-                    />
-                    <input
-                      type="password"
-                      value={candidate.password}
-                      onChange={(event) =>
-                        setCandidate({ ...candidate, password: event.target.value })
-                      }
-                      placeholder="Candidate password"
-                      required
-                    />
-                    <small className="form-hint">
-                      This password is shared across the candidate’s event interview IDs.
-                    </small>
-                  </>
+                </label>
+              </div>
+
+              <div className="interview-insights" aria-label="Interview insights">
+                <article>
+                  <span>Total interviews</span>
+                  <strong>{pastInterviews.length}</strong>
+                </article>
+                <article>
+                  <span>Completed</span>
+                  <strong>{completedPastInterviews.length}</strong>
+                </article>
+                <article>
+                  <span>Average score</span>
+                  <strong>
+                    {averageInterviewScore === null ? '—' : averageInterviewScore.toFixed(1)}
+                  </strong>
+                </article>
+                <article>
+                  <span>Completion rate</span>
+                  <strong>
+                    {pastInterviews.length
+                      ? `${Math.round((completedPastInterviews.length / pastInterviews.length) * 100)}%`
+                      : '—'}
+                  </strong>
+                </article>
+              </div>
+
+              <div className="score-chart" aria-label="Interview score chart">
+                {scoredPastInterviews.map((interview) => (
+                  <div className="score-chart-row" key={interview.interview_id}>
+                    <span title={interview.candidate_name}>{interview.candidate_name}</span>
+                    <div className="score-chart-track">
+                      <div
+                        className="score-chart-bar"
+                        style={{ width: `${Math.max(0, Math.min(100, interview.total_score))}%` }}
+                      />
+                    </div>
+                    <strong>{interview.total_score.toFixed(1)}</strong>
+                  </div>
+                ))}
+                {!scoredPastInterviews.length && (
+                  <p className="empty chart-empty">No scored interviews for this filter.</p>
                 )}
-                <select
-                  value={candidate.sub_event_id}
-                  onChange={(event) =>
-                    setCandidate({ ...candidate, sub_event_id: event.target.value })
-                  }
-                >
-                  <option value="">Assign sub-event later</option>
-                  <option value="auto">Auto-assign best match from resume</option>
-                  {subEvents.map((role) => (
-                    <option key={role.id} value={role.id}>
-                      {role.title}
-                    </option>
-                  ))}
-                </select>
-                <button className="secondary" type="submit" disabled={pendingRequests > 0}>
-                  {loadingTarget === 'candidate:create' ? (
-                    <span className="button-loader">
-                      <span className="loading-spinner" />
-                      Adding…
-                    </span>
-                  ) : candidateMode === 'existing' ? (
-                    'Assign candidate'
-                  ) : (
-                    'Create and assign'
-                  )}
-                </button>
-              </form>
-              <div className="table-wrap">
+              </div>
+
+              <div className="table-wrap past-interviews-table">
                 <table>
                   <thead>
                     <tr>
                       <th>Candidate</th>
                       <th>Sub-event</th>
-                      <th>Candidate status</th>
-                      <th>Interview status</th>
+                      <th>Status</th>
                       <th>Resume score</th>
-                      <th>Skills</th>
-                      <th>Resume</th>
-                      <th>Interview link</th>
+                      <th>Interview score</th>
+                      <th>Started</th>
                       <th>Actions</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {candidates.map((person) => (
-                      <tr key={person.id}>
+                    {pastInterviews.map((interview) => (
+                      <tr key={interview.interview_id}>
                         <td>
-                          <strong>{person.name}</strong>
-                          <small>{person.email}</small>
+                          <strong>{interview.candidate_name}</strong>
+                          <small>{interview.candidate_email}</small>
                         </td>
+                        <td>{interview.sub_event_title || 'Unassigned'}</td>
                         <td>
-                          {person.sub_event_id
-                            ? subEvents.find((role) => role.id === person.sub_event_id)?.title ||
-                              'Assigned'
-                            : person.auto_assign_sub_event
-                              ? person.resume_path
-                                ? 'No matching role'
-                                : 'Auto-assign on resume'
-                              : 'Unassigned'}
-                        </td>
-                        <td>
-                          <span className={`status ${person.status}`}>
-                            {CANDIDATE_STATUS_LABELS[person.status] || person.status}
+                          <span
+                            className={`status interview-status interview_${interview.final_status}`}
+                          >
+                            {INTERVIEW_STATUS_LABELS[
+                              interview.ended_at
+                                ? 'interview_completed'
+                                : interview.started_at
+                                  ? 'interview_started'
+                                  : 'not_started'
+                            ] || interview.final_status}
                           </span>
                         </td>
                         <td>
-                          <span className={`status interview-status ${person.interview_status}`}>
-                            {INTERVIEW_STATUS_LABELS[person.interview_status] ||
-                              person.interview_status}
-                          </span>
-                        </td>
-                        <td>
-                          {typeof person.resume_score === 'number'
-                            ? `${person.resume_score.toFixed(1)}%`
+                          {typeof interview.resume_score === 'number'
+                            ? `${interview.resume_score.toFixed(1)}%`
                             : 'Not scored'}
                         </td>
-                        <td>{person.skills?.length ? person.skills.join(', ') : '—'}</td>
                         <td>
-                          <label className="upload-button">
-                            {loadingTarget === `candidate:${person.id}` &&
-                            loadingTask === 'Parsing resume' ? (
-                              <span className="button-loader">
-                                <span className="loading-spinner" />
-                                Parsing resume…
-                              </span>
-                            ) : person.resume_path ? (
-                              'Replace resume'
-                            ) : (
-                              'Upload resume'
-                            )}
-                            <input
-                              type="file"
-                              accept=".pdf,.docx"
-                              disabled={pendingRequests > 0}
-                              onChange={(event) => uploadResume(person.id, event.target.files[0])}
-                            />
-                          </label>
+                          {typeof interview.total_score === 'number'
+                            ? interview.total_score.toFixed(1)
+                            : 'Pending'}
                         </td>
                         <td>
-                          {person.status === 'shortlisted' && !person.interview_started ? (
-                            <div className="interview-link-actions">
-                              <a
-                                href={`/?interview_id=${encodeURIComponent(person.interview_id)}`}
-                                target="_blank"
-                                rel="noreferrer"
-                              >
-                                Open link
-                              </a>
-                              <button
-                                className="action-button"
-                                type="button"
-                                onClick={() => void copyInterviewLink(person)}
-                              >
-                                Copy link
-                              </button>
-                            </div>
-                          ) : person.interview_started ? (
-                            <span className="muted">Interview started · link disabled</span>
-                          ) : (
-                            <span className="muted">Available after shortlisting</span>
-                          )}
+                          {interview.started_at
+                            ? new Date(interview.started_at).toLocaleString()
+                            : '—'}
                         </td>
                         <td>
-                          <div className="item-actions">
-                            <button
-                              className="action-button"
-                              type="button"
-                              disabled={
-                                pendingRequests > 0 ||
-                                (!person.interview_started && !person.recording_available)
-                              }
-                              onClick={() => void refreshCandidateInterview(person)}
-                            >
-                              {loadingTarget === `interview:${person.id}` ? (
-                                <span className="button-loader">
-                                  <span className="loading-spinner" />
-                                  Refreshing…
-                                </span>
-                              ) : (
-                                'Refresh interview'
-                              )}
-                            </button>
-                            <button
-                              className="action-button"
-                              type="button"
-                              disabled={pendingRequests > 0 || !person.recording_available}
-                              onClick={() => viewInterviewRecording(person)}
-                            >
-                              {loadingTarget === `recording:${person.id}` ? (
-                                <span className="button-loader">
-                                  <span className="loading-spinner" />
-                                  Loading…
-                                </span>
-                              ) : (
-                                'View recording'
-                              )}
-                            </button>
-                            <button
-                              className="action-button"
-                              type="button"
-                              disabled={pendingRequests > 0 || !person.resume_path}
-                              onClick={() => viewCandidateResume(person)}
-                            >
-                              {loadingTarget === `resume:${person.id}` ? (
-                                <span className="button-loader">
-                                  <span className="loading-spinner" />
-                                  Loading…
-                                </span>
-                              ) : (
-                                'View resume'
-                              )}
-                            </button>
-                            <button
-                              className="action-button"
-                              type="button"
-                              disabled={pendingRequests > 0}
-                              onClick={() => viewRoleScores(person)}
-                            >
-                              {loadingTarget === `scores:${person.id}` ? (
-                                <span className="button-loader">
-                                  <span className="loading-spinner" />
-                                  Scoring…
-                                </span>
-                              ) : (
-                                'View JD scores'
-                              )}
-                            </button>
-                            <button
-                              className="action-button"
-                              type="button"
-                              disabled={pendingRequests > 0}
-                              onClick={() => startEditing('candidate', person)}
-                            >
-                              {loadingTarget === `candidate:${person.id}` &&
-                              loadingTask === 'Updating candidate' ? (
-                                <span className="button-loader">
-                                  <span className="loading-spinner" />
-                                  Updating…
-                                </span>
-                              ) : (
-                                'Edit'
-                              )}
-                            </button>
-                            <button
-                              className="action-button danger"
-                              type="button"
-                              disabled={pendingRequests > 0}
-                              onClick={() => deleteItem('candidate', person)}
-                            >
-                              {loadingTarget === `candidate:${person.id}` &&
-                              loadingTask === 'Deleting candidate' ? (
-                                <span className="button-loader">
-                                  <span className="loading-spinner" />
-                                  Deleting…
-                                </span>
-                              ) : (
-                                'Delete'
-                              )}
-                            </button>
-                          </div>
+                          <button
+                            className="action-button"
+                            type="button"
+                            onClick={() =>
+                              void viewInterviewReport({
+                                id: interview.assignment_id,
+                                name: interview.candidate_name,
+                              })
+                            }
+                          >
+                            View report
+                          </button>
                         </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
-                {!candidates.length && (
-                  <p className="empty table-empty">
-                    {pendingRequests > 0 ? (
-                      <span className="button-loader">
-                        <span className="loading-spinner" />
-                        Loading candidates…
-                      </span>
-                    ) : (
-                      'No candidates yet.'
-                    )}
-                  </p>
+                {!pastInterviews.length && (
+                  <p className="empty table-empty">No past interviews for this filter.</p>
                 )}
               </div>
             </section>
-          </div>
+
+            <div className="dashboard-grid">
+              <section className="panel">
+                <div className="panel-header">
+                  <div>
+                    <p className="eyebrow">Roles</p>
+                    <h2>Sub-events</h2>
+                  </div>
+                  <span className="count">{subEvents.length}</span>
+                </div>
+                <form className="stacked-form" onSubmit={createSubEvent}>
+                  <input
+                    value={subEvent.title}
+                    onChange={(event) => setSubEvent({ ...subEvent, title: event.target.value })}
+                    placeholder="Role title"
+                    required
+                  />
+                  <textarea
+                    value={subEvent.job_description}
+                    onChange={(event) =>
+                      setSubEvent({ ...subEvent, job_description: event.target.value })
+                    }
+                    placeholder="Job description"
+                    rows={4}
+                    required
+                  />
+                  <button className="secondary" type="submit" disabled={pendingRequests > 0}>
+                    {loadingTarget === 'subEvent:create' ? (
+                      <span className="button-loader">
+                        <span className="loading-spinner" />
+                        Creating…
+                      </span>
+                    ) : (
+                      'Add sub-event'
+                    )}
+                  </button>
+                </form>
+                <div className="list">
+                  {subEvents.map((role) => (
+                    <article className="list-item" key={role.id}>
+                      <div className="list-item-heading">
+                        <strong>{role.title}</strong>
+                        <div className="item-actions">
+                          <button
+                            className="action-button"
+                            type="button"
+                            disabled={pendingRequests > 0}
+                            onClick={() => startEditing('subEvent', role)}
+                          >
+                            {loadingTarget === `subEvent:${role.id}` &&
+                            loadingTask === 'Updating sub-event' ? (
+                              <span className="button-loader">
+                                <span className="loading-spinner" />
+                                Updating…
+                              </span>
+                            ) : (
+                              'Edit'
+                            )}
+                          </button>
+                          <button
+                            className="action-button danger"
+                            type="button"
+                            disabled={pendingRequests > 0}
+                            onClick={() => deleteItem('subEvent', role)}
+                          >
+                            {loadingTarget === `subEvent:${role.id}` &&
+                            loadingTask === 'Deleting sub-event' ? (
+                              <span className="button-loader">
+                                <span className="loading-spinner" />
+                                Deleting…
+                              </span>
+                            ) : (
+                              'Delete'
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                      <p>{role.job_description}</p>
+                    </article>
+                  ))}
+                  {!subEvents.length && (
+                    <p className="empty">
+                      {pendingRequests > 0 ? (
+                        <span className="button-loader">
+                          <span className="loading-spinner" />
+                          Loading sub-events…
+                        </span>
+                      ) : (
+                        'No sub-events yet.'
+                      )}
+                    </p>
+                  )}
+                </div>
+              </section>
+
+              <section className="panel">
+                <div className="panel-header">
+                  <div>
+                    <p className="eyebrow">Talent</p>
+                    <h2>Candidates</h2>
+                  </div>
+                  <span className="count">{candidates.length}</span>
+                </div>
+                <form className="stacked-form candidate-form" onSubmit={createCandidate}>
+                  <select
+                    aria-label="Candidate action"
+                    value={candidateMode}
+                    onChange={(event) => {
+                      const mode = event.target.value
+                      setCandidateMode(mode)
+                      if (mode === 'existing' && !candidateDirectoryLoaded) {
+                        void loadCandidateDirectory()
+                      }
+                    }}
+                  >
+                    <option value="new">Create new candidate</option>
+                    <option
+                      value="existing"
+                      disabled={candidateDirectoryLoaded && !availableCandidates.length}
+                    >
+                      Select existing candidate
+                    </option>
+                  </select>
+                  {candidateMode === 'existing' ? (
+                    <select
+                      aria-label="Existing candidate"
+                      value={candidate.candidate_id}
+                      onChange={(event) =>
+                        setCandidate({ ...candidate, candidate_id: event.target.value })
+                      }
+                      required
+                    >
+                      <option value="">
+                        {pendingRequests > 0 && !candidateDirectoryLoaded
+                          ? 'Loading candidates…'
+                          : 'Choose a candidate'}
+                      </option>
+                      {availableCandidates.map((profile) => (
+                        <option key={profile.id} value={profile.id}>
+                          {profile.name} — {profile.email}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <>
+                      <input
+                        value={candidate.name}
+                        onChange={(event) =>
+                          setCandidate({ ...candidate, name: event.target.value })
+                        }
+                        placeholder="Candidate name"
+                        required
+                      />
+                      <input
+                        type="email"
+                        value={candidate.email}
+                        onChange={(event) =>
+                          setCandidate({ ...candidate, email: event.target.value })
+                        }
+                        placeholder="Email"
+                        required
+                      />
+                      <input
+                        value={candidate.phone}
+                        onChange={(event) =>
+                          setCandidate({ ...candidate, phone: event.target.value })
+                        }
+                        placeholder="Phone"
+                      />
+                      <input
+                        type="password"
+                        value={candidate.password}
+                        onChange={(event) =>
+                          setCandidate({ ...candidate, password: event.target.value })
+                        }
+                        placeholder="Candidate password"
+                        required
+                      />
+                      <small className="form-hint">
+                        This password is shared across the candidate’s event interview IDs.
+                      </small>
+                    </>
+                  )}
+                  <select
+                    value={candidate.sub_event_id}
+                    onChange={(event) =>
+                      setCandidate({ ...candidate, sub_event_id: event.target.value })
+                    }
+                  >
+                    <option value="">Assign sub-event later</option>
+                    <option value="auto">Auto-assign best match from resume</option>
+                    {subEvents.map((role) => (
+                      <option key={role.id} value={role.id}>
+                        {role.title}
+                      </option>
+                    ))}
+                  </select>
+                  <button className="secondary" type="submit" disabled={pendingRequests > 0}>
+                    {loadingTarget === 'candidate:create' ? (
+                      <span className="button-loader">
+                        <span className="loading-spinner" />
+                        Adding…
+                      </span>
+                    ) : candidateMode === 'existing' ? (
+                      'Assign candidate'
+                    ) : (
+                      'Create and assign'
+                    )}
+                  </button>
+                </form>
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Candidate</th>
+                        <th>Sub-event</th>
+                        <th>Candidate status</th>
+                        <th>Interview status</th>
+                        <th>Resume score</th>
+                        <th>Skills</th>
+                        <th>Resume</th>
+                        <th>Interview link</th>
+                        <th>Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {candidates.map((person) => (
+                        <tr key={person.id}>
+                          <td>
+                            <strong>{person.name}</strong>
+                            <small>{person.email}</small>
+                          </td>
+                          <td>
+                            {person.sub_event_id
+                              ? subEvents.find((role) => role.id === person.sub_event_id)?.title ||
+                                'Assigned'
+                              : person.auto_assign_sub_event
+                                ? person.resume_path
+                                  ? 'No matching role'
+                                  : 'Auto-assign on resume'
+                                : 'Unassigned'}
+                          </td>
+                          <td>
+                            <span className={`status ${person.status}`}>
+                              {CANDIDATE_STATUS_LABELS[person.status] || person.status}
+                            </span>
+                          </td>
+                          <td>
+                            <span className={`status interview-status ${person.interview_status}`}>
+                              {INTERVIEW_STATUS_LABELS[person.interview_status] ||
+                                person.interview_status}
+                            </span>
+                          </td>
+                          <td>
+                            {typeof person.resume_score === 'number'
+                              ? `${person.resume_score.toFixed(1)}%`
+                              : 'Not scored'}
+                          </td>
+                          <td>{person.skills?.length ? person.skills.join(', ') : '—'}</td>
+                          <td>
+                            <label className="upload-button">
+                              {loadingTarget === `candidate:${person.id}` &&
+                              loadingTask === 'Parsing resume' ? (
+                                <span className="button-loader">
+                                  <span className="loading-spinner" />
+                                  Parsing resume…
+                                </span>
+                              ) : person.resume_path ? (
+                                'Replace resume'
+                              ) : (
+                                'Upload resume'
+                              )}
+                              <input
+                                type="file"
+                                accept=".pdf,.docx"
+                                disabled={pendingRequests > 0}
+                                onChange={(event) => uploadResume(person.id, event.target.files[0])}
+                              />
+                            </label>
+                          </td>
+                          <td>
+                            {person.status === 'shortlisted' && !person.interview_started ? (
+                              <div className="interview-link-actions">
+                                <a
+                                  href={`/?interview_id=${encodeURIComponent(person.interview_id)}`}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                >
+                                  Open link
+                                </a>
+                                <button
+                                  className="action-button"
+                                  type="button"
+                                  onClick={() => void copyInterviewLink(person)}
+                                >
+                                  Copy link
+                                </button>
+                              </div>
+                            ) : person.interview_started ? (
+                              <span className="muted">Interview started · link disabled</span>
+                            ) : (
+                              <span className="muted">Available after shortlisting</span>
+                            )}
+                          </td>
+                          <td>
+                            <div className="item-actions">
+                              <button
+                                className="action-button"
+                                type="button"
+                                disabled={
+                                  pendingRequests > 0 ||
+                                  (!person.interview_started && !person.recording_available)
+                                }
+                                onClick={() => void refreshCandidateInterview(person)}
+                              >
+                                {loadingTarget === `interview:${person.id}` ? (
+                                  <span className="button-loader">
+                                    <span className="loading-spinner" />
+                                    Refreshing…
+                                  </span>
+                                ) : (
+                                  'Refresh interview'
+                                )}
+                              </button>
+                              <button
+                                className="action-button"
+                                type="button"
+                                disabled={pendingRequests > 0 || !person.recording_available}
+                                onClick={() => viewInterviewRecording(person)}
+                              >
+                                {loadingTarget === `recording:${person.id}` ? (
+                                  <span className="button-loader">
+                                    <span className="loading-spinner" />
+                                    Loading…
+                                  </span>
+                                ) : (
+                                  'View recording'
+                                )}
+                              </button>
+                              <button
+                                className="action-button"
+                                type="button"
+                                disabled={
+                                  pendingRequests > 0 || person.interview_status === 'not_started'
+                                }
+                                onClick={() => viewInterviewReport(person)}
+                              >
+                                {loadingTarget === `report:${person.id}` ? (
+                                  <span className="button-loader">
+                                    <span className="loading-spinner" />
+                                    Loading…
+                                  </span>
+                                ) : (
+                                  'View report'
+                                )}
+                              </button>
+                              <button
+                                className="action-button"
+                                type="button"
+                                disabled={pendingRequests > 0 || !person.resume_path}
+                                onClick={() => viewCandidateResume(person)}
+                              >
+                                {loadingTarget === `resume:${person.id}` ? (
+                                  <span className="button-loader">
+                                    <span className="loading-spinner" />
+                                    Loading…
+                                  </span>
+                                ) : (
+                                  'View resume'
+                                )}
+                              </button>
+                              <button
+                                className="action-button"
+                                type="button"
+                                disabled={pendingRequests > 0}
+                                onClick={() => viewRoleScores(person)}
+                              >
+                                {loadingTarget === `scores:${person.id}` ? (
+                                  <span className="button-loader">
+                                    <span className="loading-spinner" />
+                                    Scoring…
+                                  </span>
+                                ) : (
+                                  'View JD scores'
+                                )}
+                              </button>
+                              <button
+                                className="action-button"
+                                type="button"
+                                disabled={pendingRequests > 0}
+                                onClick={() => startEditing('candidate', person)}
+                              >
+                                {loadingTarget === `candidate:${person.id}` &&
+                                loadingTask === 'Updating candidate' ? (
+                                  <span className="button-loader">
+                                    <span className="loading-spinner" />
+                                    Updating…
+                                  </span>
+                                ) : (
+                                  'Edit'
+                                )}
+                              </button>
+                              <button
+                                className="action-button danger"
+                                type="button"
+                                disabled={pendingRequests > 0}
+                                onClick={() => deleteItem('candidate', person)}
+                              >
+                                {loadingTarget === `candidate:${person.id}` &&
+                                loadingTask === 'Deleting candidate' ? (
+                                  <span className="button-loader">
+                                    <span className="loading-spinner" />
+                                    Deleting…
+                                  </span>
+                                ) : (
+                                  'Delete'
+                                )}
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  {!candidates.length && (
+                    <p className="empty table-empty">
+                      {pendingRequests > 0 ? (
+                        <span className="button-loader">
+                          <span className="loading-spinner" />
+                          Loading candidates…
+                        </span>
+                      ) : (
+                        'No candidates yet.'
+                      )}
+                    </p>
+                  )}
+                </div>
+              </section>
+            </div>
+          </>
         )}
         {scoreDetails && (
           <div
@@ -2280,6 +2892,98 @@ function App() {
                 <a href={resumePreview.signedUrl} target="_blank" rel="noreferrer">
                   Open in new tab
                 </a>
+              </footer>
+            </section>
+          </div>
+        )}
+        {reportPreview && (
+          <div className="modal-backdrop" onMouseDown={() => setReportPreview(null)}>
+            <section
+              className="edit-modal report-modal"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="report-preview-title"
+              onMouseDown={(event) => event.stopPropagation()}
+            >
+              <header className="resume-modal-header">
+                <div>
+                  <h2 id="report-preview-title">Interview report card</h2>
+                  <p>{reportPreview.candidateName}</p>
+                </div>
+                <button
+                  className="action-button"
+                  type="button"
+                  aria-label="Close interview report"
+                  onClick={() => setReportPreview(null)}
+                >
+                  Close
+                </button>
+              </header>
+              <div className="report-summary">
+                <div>
+                  <span>Role</span>
+                  <strong>{reportPreview.report.role_title || 'Not assigned'}</strong>
+                </div>
+                <div>
+                  <span>Resume score</span>
+                  <strong>
+                    {typeof reportPreview.report.resume_score === 'number'
+                      ? `${reportPreview.report.resume_score.toFixed(1)}%`
+                      : 'Pending'}
+                  </strong>
+                </div>
+                <div>
+                  <span>Interview score</span>
+                  <strong>
+                    {typeof reportPreview.report.total_score === 'number'
+                      ? reportPreview.report.total_score.toFixed(1)
+                      : 'Pending'}
+                  </strong>
+                </div>
+                <div>
+                  <span>Status</span>
+                  <strong>{reportPreview.report.final_status}</strong>
+                </div>
+              </div>
+              <div className="report-question-list">
+                {reportPreview.report.questions.map((item, index) => (
+                  <article className="report-question" key={item.question_id}>
+                    <header>
+                      <strong>
+                        {index + 1}. {item.skill} · Level {item.difficulty}
+                      </strong>
+                      <span>
+                        {typeof item.score === 'number' ? item.score.toFixed(1) : 'Pending'}
+                      </span>
+                    </header>
+                    <p>
+                      <b>Question:</b> {item.question_text}
+                    </p>
+                    <p>
+                      <b>Answer:</b> {item.answer_text || 'No answer submitted'}
+                    </p>
+                    {item.justification && (
+                      <p>
+                        <b>Justification:</b> {item.justification}
+                      </p>
+                    )}
+                  </article>
+                ))}
+              </div>
+              <footer className="resume-modal-footer">
+                <span>Interview ID: {reportPreview.report.interview_identifier}</span>
+                <button
+                  className="secondary"
+                  type="button"
+                  onClick={() =>
+                    void downloadAdminReportPdf({
+                      id: reportPreview.assignmentId,
+                      interview_id: reportPreview.report.interview_identifier,
+                    })
+                  }
+                >
+                  Download PDF
+                </button>
               </footer>
             </section>
           </div>

@@ -487,7 +487,7 @@ def test_resume_rejects_empty_and_unsupported_files():
 
 
 def test_provider_error_is_returned_as_gateway_error(monkeypatch):
-    def reject_extraction(_text):
+    def reject_extraction(_text, _llm_settings=None):
         request = httpx.Request(
             "POST", "https://api.groq.com/openai/v1/chat/completions"
         )

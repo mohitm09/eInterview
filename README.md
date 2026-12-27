@@ -1,6 +1,6 @@
 # AI Interview Portal
 
-An AI-assisted interview platform for event setup, candidate resume screening, adaptive interviews, and scored reports. This repository is under active development; the current implementation is the project foundation, not the complete interview workflow.
+An AI-assisted interview platform for event setup, candidate resume screening, adaptive interviews, and scored reports. The end-to-end MVP is implemented and is being prepared for deployment.
 
 See the [build plan](./ai_interview_portal_plan.md) for the MVP scope and schedule.
 
@@ -13,7 +13,7 @@ See the [build plan](./ai_interview_portal_plan.md) for the MVP scope and schedu
 
 ## Run locally
 
-### Initialize the database and create an admin
+### Initialize the database and create the super admin
 
 Create a root `.env` based on [`.env.example`](./.env.example), set `DATABASE_URL` to your PostgreSQL connection, then run:
 
@@ -23,7 +23,9 @@ uv sync --group dev
 uv run python initialize_db.py
 ```
 
-The script applies all Alembic migrations, prompts for an admin email and organization name, and securely prompts for an admin password. The plaintext password is never saved. Running it again with the same email leaves that existing account unchanged.
+The script applies all Alembic migrations and securely prompts for the `admin@einterview.com` super-admin password. The plaintext password is never saved. Running it again does not change the existing password.
+
+The `20261227_0009` migration intentionally clears existing tenant data while retaining the `admin@einterview.com` account when present. Back up any database you need before applying it. Supabase Storage objects are not deleted by the database migration and must be cleared separately when a full reset is intended.
 
 ### Docker Compose
 
@@ -90,8 +92,11 @@ GitHub Actions runs these checks for pushes and pull requests. The backend test 
 - `POST /auth/admin/login` accepts `{ "email": "...", "password": "..." }`
 - `POST /auth/candidate/join` accepts `{ "interview_id": "...", "password": "..." }`
 - Both endpoints return a bearer access token
-- `GET /auth/admin/me` requires an admin token
+- `admin@einterview.com` is the super admin and can create tenant admins with `POST /admin/admins`
+- Each tenant admin receives a separate organization; the database enforces one admin per organization
+- `GET /auth/admin/me` requires an admin token and indicates whether it is the super admin
 - `GET /auth/candidate/me` requires a candidate token
+- `GET/PUT /admin/llm-settings` lets a tenant admin set their organization model and API key; the API key is encrypted at rest and never returned
 
 Set `JWT_SECRET` and optionally `JWT_EXPIRATION_MINUTES` before starting the API. The development fallback is not suitable outside local testing.
 
@@ -117,7 +122,7 @@ POST /candidates/{assignment_id}/resume
 multipart/form-data field: resume
 ```
 
-Resumes are limited to 10 MB. Configure `LLM_MODE=litellm` and `LITELLM_URL` to generate interview questions through the LLM and use structured LLM-based skill extraction and answer scoring. Set `LLM_MODEL` and `LLM_API_KEY` as required by your OpenAI-compatible LiteLLM endpoint. `LLM_MODE=mock` is available for local development and tests.
+Resumes are limited to 10 MB. Configure `LLM_MODE=litellm` and the shared `LITELLM_URL` to use an OpenAI-compatible LiteLLM endpoint. Each tenant admin sets their own model and API key in the admin workspace; the key is encrypted using `LLM_CREDENTIAL_ENCRYPTION_KEY`. `LLM_MODE=mock` is available for local development and tests.
 Resume files are stored in a private Supabase Storage bucket. Configure
 `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_RESUME_BUCKET`, and
 `SUPABASE_RESUME_PREFIX` in
@@ -148,4 +153,6 @@ recording, and uploads are limited to 10 MiB.
 - GitHub Actions checks for linting, formatting, type checking, backend tests, coverage, and frontend build
 - Admin React shell for event setup, sub-events, candidate creation, and resume uploads
 
-Admin authentication, event and candidate management, resume processing and scoring, the interview state machine with answer scoring, and the candidate join/rules/timed interview UI are implemented. Shortlisted candidate rows display password-protected links until the interview starts, provide admin-only recording playback, and allow admins to refresh an interview. Reports remain planned.
+Admin authentication, isolated admin organizations, per-organization LLM settings, event and candidate management, resume processing and scoring, the interview state machine with answer scoring, candidate join/rules/timed interview UI, report cards/PDFs, and the past-interviews dashboard are implemented. Shortlisted candidate rows display password-protected links until the interview starts, provide admin-only recording playback, and allow admins to refresh an interview.
+
+See [deployment_plan.md](./deployment_plan.md) for the deployment sequence and free-tier hosting setup.
