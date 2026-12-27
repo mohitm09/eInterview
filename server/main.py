@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
+import os
 from pathlib import Path
 from secrets import token_hex
 import mimetypes
@@ -8,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 import httpx
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import getSampleStyleSheet
@@ -35,8 +36,15 @@ from models import (
     Interview,
     InterviewRecording,
     LLMUsage,
+    Organization,
     Question,
     SubEvent,
+)
+from llm_config import (
+    LLMConfigurationError,
+    LLMSettings,
+    encrypt_api_key,
+    settings_for_organization,
 )
 from resume import extract_resume_text
 from scoring import embed_text, shortlist_status_for_score
@@ -46,6 +54,7 @@ from agents import (
     AnswerScoringAgent,
     CompletedQuestion,
     InterviewEngine,
+    QuestionGenerator,
     ResumeProcessingWorkflow,
     RoleAssigningAgent,
 )
@@ -61,15 +70,58 @@ from storage import (
 app = FastAPI(title="AI Interview Portal", version="0.1.0")
 INTERVIEW_QUESTION_SECONDS = 60
 MAX_INTERVIEW_RECORDING_BYTES = 10 * 1024 * 1024
+SUPER_ADMIN_EMAIL = "admin@einterview.com"
 
 
 class CandidateJoinResponse(TokenResponse):
     candidate_name: str
 
 
+class AdminProfileResponse(BaseModel):
+    id: int
+    email: str
+    role: str
+    is_super_admin: bool
+    organization_name: str
+    llm_model: str | None = None
+    llm_api_key_configured: bool
+
+
+class TenantAdminCreateRequest(BaseModel):
+    email: EmailStr
+    organization_name: str = Field(min_length=1, max_length=200)
+    password: str = Field(min_length=12)
+
+
+class TenantAdminResponse(BaseModel):
+    id: int
+    email: str
+    organization_id: int
+    organization_name: str
+    llm_model: str | None = None
+    llm_api_key_configured: bool
+
+
+class OrganizationLLMSettingsUpdate(BaseModel):
+    model: str = Field(min_length=1, max_length=200)
+    api_key: str | None = Field(default=None, min_length=1)
+
+
+class OrganizationLLMSettingsResponse(BaseModel):
+    model: str | None = None
+    api_key_configured: bool
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://localhost"],
+    allow_origins=[
+        origin.strip()
+        for origin in os.getenv(
+            "CORS_ALLOWED_ORIGINS",
+            "http://localhost:5173,http://localhost",
+        ).split(",")
+        if origin.strip()
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -83,7 +135,9 @@ def health():
 
 @app.post("/auth/admin/login", response_model=TokenResponse)
 def admin_login(payload: AdminLoginRequest, db: Session = Depends(get_db)):
-    admin = db.scalar(select(Admin).where(Admin.email == payload.email))
+    admin = db.scalar(
+        select(Admin).where(func.lower(Admin.email) == str(payload.email).lower())
+    )
     if admin is None or not verify_password(payload.password, admin.password_hash):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -129,13 +183,59 @@ def candidate_join(payload: CandidateJoinRequest, db: Session = Depends(get_db))
     )
 
 
-def require_admin(principal: Principal = Depends(require_principal)) -> Principal:
+def require_admin(
+    principal: Principal = Depends(require_principal),
+    db: Session = Depends(get_db),
+) -> Principal:
     if principal.role != "admin":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Admin access required",
         )
+    admin = db.get(Admin, int(principal.subject))
+    if admin is None or admin.is_super_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant admin access required",
+        )
     return principal
+
+
+def require_super_admin(
+    principal: Principal = Depends(require_principal),
+    db: Session = Depends(get_db),
+) -> Principal:
+    if principal.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Super admin access required",
+        )
+    admin = db.get(Admin, int(principal.subject))
+    if (
+        admin is None
+        or not admin.is_super_admin
+        or admin.email.lower() != SUPER_ADMIN_EMAIL
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Super admin access required",
+        )
+    return principal
+
+
+def principal_admin(principal: Principal, db: Session) -> Admin:
+    if principal.role != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin access required",
+        )
+    admin = db.get(Admin, int(principal.subject))
+    if admin is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Admin account not found",
+        )
+    return admin
 
 
 def require_candidate(
@@ -165,14 +265,199 @@ def require_candidate(
     return principal
 
 
-@app.get("/auth/admin/me")
-def admin_me(principal: Principal = Depends(require_admin)):
-    return {"id": principal.subject, "role": principal.role}
-
-
 @app.get("/auth/candidate/me")
 def candidate_me(principal: Principal = Depends(require_candidate)):
     return {"id": principal.subject, "role": principal.role}
+
+
+@app.get("/auth/admin/me", response_model=AdminProfileResponse)
+def admin_me(
+    principal: Principal = Depends(require_principal),
+    db: Session = Depends(get_db),
+):
+    admin = principal_admin(principal, db)
+    organization = db.get(Organization, admin.org_id)
+    if organization is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Admin organization not found",
+        )
+    return AdminProfileResponse(
+        id=admin.id,
+        email=admin.email,
+        role="super_admin" if admin.is_super_admin else "admin",
+        is_super_admin=admin.is_super_admin,
+        organization_name=organization.name,
+        llm_model=organization.llm_model,
+        llm_api_key_configured=bool(organization.llm_api_key_encrypted),
+    )
+
+
+def tenant_organization_for_principal(
+    principal: Principal,
+    db: Session,
+) -> Organization:
+    admin = principal_admin(principal, db)
+    if admin.is_super_admin or admin.email.lower() == SUPER_ADMIN_EMAIL:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Super admin does not have tenant settings",
+        )
+    organization = db.get(Organization, admin.org_id)
+    if organization is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Admin organization not found",
+        )
+    return organization
+
+
+def llm_settings_for_assignment(
+    db: Session,
+    assignment: CandidateAssignment,
+) -> LLMSettings:
+    event = db.get(Event, assignment.event_id)
+    if event is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Interview event not found",
+        )
+    return settings_for_organization(db, event.org_id)
+
+
+@app.get("/admin/admins", response_model=list[TenantAdminResponse])
+def list_tenant_admins(
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_super_admin),
+):
+    records = db.execute(
+        select(Admin, Organization)
+        .join(Organization, Organization.id == Admin.org_id)
+        .where(Admin.is_super_admin.is_(False))
+        .order_by(func.lower(Admin.email))
+    ).all()
+    return [
+        TenantAdminResponse(
+            id=admin.id,
+            email=admin.email,
+            organization_id=organization.id,
+            organization_name=organization.name,
+            llm_model=organization.llm_model,
+            llm_api_key_configured=bool(organization.llm_api_key_encrypted),
+        )
+        for admin, organization in records
+    ]
+
+
+@app.post(
+    "/admin/admins",
+    response_model=TenantAdminResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_tenant_admin(
+    payload: TenantAdminCreateRequest,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_super_admin),
+):
+    email = str(payload.email).strip().lower()
+    if email == SUPER_ADMIN_EMAIL:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The super admin email is reserved",
+        )
+    organization_name = payload.organization_name.strip()
+    if not organization_name:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Organization name cannot be blank",
+        )
+    if db.scalar(select(Admin.id).where(func.lower(Admin.email) == email)) is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An admin with this email already exists",
+        )
+
+    organization = Organization(name=organization_name)
+    db.add(organization)
+    db.flush()
+    admin = Admin(
+        org_id=organization.id,
+        email=email,
+        password_hash=hash_password(payload.password),
+        is_super_admin=False,
+    )
+    db.add(admin)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An admin with this email already exists",
+        ) from exc
+    db.refresh(admin)
+    db.refresh(organization)
+    return TenantAdminResponse(
+        id=admin.id,
+        email=admin.email,
+        organization_id=organization.id,
+        organization_name=organization.name,
+        llm_model=organization.llm_model,
+        llm_api_key_configured=False,
+    )
+
+
+@app.get(
+    "/admin/llm-settings",
+    response_model=OrganizationLLMSettingsResponse,
+)
+def get_organization_llm_settings(
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_admin),
+):
+    organization = tenant_organization_for_principal(principal, db)
+    return OrganizationLLMSettingsResponse(
+        model=organization.llm_model,
+        api_key_configured=bool(organization.llm_api_key_encrypted),
+    )
+
+
+@app.put(
+    "/admin/llm-settings",
+    response_model=OrganizationLLMSettingsResponse,
+)
+def update_organization_llm_settings(
+    payload: OrganizationLLMSettingsUpdate,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_admin),
+):
+    organization = tenant_organization_for_principal(principal, db)
+    model = payload.model.strip()
+    if not model:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Model cannot be blank",
+        )
+    api_key = payload.api_key.strip() if payload.api_key is not None else ""
+    if api_key:
+        try:
+            organization.llm_api_key_encrypted = encrypt_api_key(api_key)
+        except RuntimeError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(exc),
+            ) from exc
+    elif not organization.llm_api_key_encrypted:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="An API key is required for initial LLM setup",
+        )
+    organization.llm_model = model
+    db.commit()
+    return OrganizationLLMSettingsResponse(
+        model=organization.llm_model,
+        api_key_configured=bool(organization.llm_api_key_encrypted),
+    )
 
 
 class EventCreate(BaseModel):
@@ -1184,12 +1469,18 @@ async def upload_candidate_resume(
         .order_by(SubEvent.id)
     ).all()
     try:
-        result = ResumeProcessingWorkflow().run(
+        llm_settings = llm_settings_for_assignment(db, assignment)
+        result = ResumeProcessingWorkflow(llm_settings).run(
             text,
             sub_events,
             auto_assign_sub_event=assignment.auto_assign_sub_event,
             selected_sub_event_id=assignment.sub_event_id,
         )
+    except LLMConfigurationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
     except httpx.HTTPStatusError as exc:
         provider_detail = exc.response.text[:500] or "No response details"
         raise HTTPException(
@@ -1198,6 +1489,11 @@ async def upload_candidate_resume(
                 f"Skill extraction provider returned HTTP "
                 f"{exc.response.status_code}: {provider_detail}"
             ),
+        ) from exc
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
         ) from exc
 
     suffix = Path(resume.filename).suffix.lower()
@@ -1545,23 +1841,31 @@ def create_next_interview_question(
     if pending_question is not None:
         return pending_question
 
-    texts, embeddings = existing_question_data(db, interview)
-    engine = InterviewEngine(interview_skills(assignment))
-    slot = engine.next_slot(completed_interview_questions(db, interview))
-    if slot is None:
-        if interview.ended_at is None:
-            interview.ended_at = datetime.now()
-            interview.final_status = "completed"
-        db.commit()
-        return None
-
     try:
+        texts, embeddings = existing_question_data(db, interview)
+        engine = InterviewEngine(interview_skills(assignment))
+        slot = engine.next_slot(completed_interview_questions(db, interview))
+        if slot is None:
+            if interview.ended_at is None:
+                interview.ended_at = datetime.now()
+                interview.final_status = "completed"
+            db.commit()
+            return None
+
+        engine.question_generator = QuestionGenerator(
+            llm_settings_for_assignment(db, assignment)
+        )
         generated = engine.generate_for_slot(
             slot[0],
             slot[1],
             existing_texts=texts,
             existing_embeddings=embeddings,
         )
+    except LLMConfigurationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
     except RuntimeError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -1927,12 +2231,17 @@ def submit_interview_answer(
     )
 
     try:
-        result = AnswerScoringAgent().run(
+        result = AnswerScoringAgent(llm_settings_for_assignment(db, assignment)).run(
             question.text,
             payload.text,
             skill=question.skill,
             difficulty=question.difficulty,
         )
+    except LLMConfigurationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
     except httpx.HTTPStatusError as exc:
         provider_detail = exc.response.text[:500] or "No response details"
         raise HTTPException(

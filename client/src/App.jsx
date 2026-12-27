@@ -1033,6 +1033,180 @@ function CandidateInterview({ token, interviewId, candidateName, onSignOut }) {
   )
 }
 
+function SuperAdminDashboard({ token, onSignOut }) {
+  const [admins, setAdmins] = useState([])
+  const [form, setForm] = useState({ email: '', organization_name: '', password: '' })
+  const [error, setError] = useState('')
+  const [message, setMessage] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  const request = useCallback(
+    async (path, options = {}) => {
+      const response = await fetch(`${API_URL}${path}`, {
+        ...options,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          ...options.headers,
+        },
+      })
+      if (!response.ok) {
+        let detail = `Request failed (${response.status})`
+        try {
+          detail = (await response.json()).detail || detail
+        } catch {
+          // Keep the HTTP status message when the response is not JSON.
+        }
+        throw new Error(detail)
+      }
+      return response.status === 204 ? null : response.json()
+    },
+    [token],
+  )
+
+  const loadAdmins = useCallback(async () => {
+    try {
+      setAdmins(await request('/admin/admins'))
+      setError('')
+    } catch (requestError) {
+      setError(requestError.message)
+    }
+  }, [request])
+
+  useEffect(() => {
+    void loadAdmins()
+  }, [loadAdmins])
+
+  async function createAdmin(event) {
+    event.preventDefault()
+    setBusy(true)
+    setError('')
+    setMessage('')
+    try {
+      await request('/admin/admins', {
+        method: 'POST',
+        body: JSON.stringify(form),
+      })
+      setForm({ email: '', organization_name: '', password: '' })
+      setMessage('Admin created. Share the initial password securely.')
+      await loadAdmins()
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div>
+          <div className="brand">
+            <span className="brand-mark">AI</span> Interview
+          </div>
+          <nav>
+            <button className="nav-item active" type="button">
+              Admin accounts
+            </button>
+          </nav>
+        </div>
+        <button className="logout" type="button" onClick={onSignOut}>
+          Sign out
+        </button>
+      </aside>
+      <main className="workspace">
+        <header className="topbar">
+          <div>
+            <p className="eyebrow">Super admin</p>
+            <h1>Admin accounts</h1>
+          </div>
+        </header>
+        {error && (
+          <div className="toast error" role="alert">
+            {error}
+          </div>
+        )}
+        {message && (
+          <div className="toast success" role="status">
+            {message}
+          </div>
+        )}
+        <div className="dashboard-grid super-admin-grid">
+          <section className="panel">
+            <div className="panel-header">
+              <div>
+                <p className="eyebrow">Tenant setup</p>
+                <h2>Create admin</h2>
+              </div>
+            </div>
+            <form className="stacked-form" onSubmit={createAdmin}>
+              <label>
+                Admin email
+                <input
+                  type="email"
+                  value={form.email}
+                  onChange={(event) => setForm({ ...form, email: event.target.value })}
+                  required
+                />
+              </label>
+              <label>
+                Organization name
+                <input
+                  value={form.organization_name}
+                  onChange={(event) => setForm({ ...form, organization_name: event.target.value })}
+                  required
+                />
+              </label>
+              <label>
+                Initial password
+                <input
+                  type="password"
+                  value={form.password}
+                  onChange={(event) => setForm({ ...form, password: event.target.value })}
+                  minLength={12}
+                  autoComplete="new-password"
+                  required
+                />
+              </label>
+              <small className="form-hint">
+                Each admin receives a separate organization. They must add their own LLM model and
+                API key after signing in.
+              </small>
+              <button className="primary" type="submit" disabled={busy}>
+                {busy ? 'Creating…' : 'Create admin'}
+              </button>
+            </form>
+          </section>
+          <section className="panel">
+            <div className="panel-header">
+              <div>
+                <p className="eyebrow">Tenants</p>
+                <h2>Organizations</h2>
+              </div>
+              <span className="count">{admins.length}</span>
+            </div>
+            <div className="list">
+              {admins.map((admin) => (
+                <article className="list-item" key={admin.id}>
+                  <div className="list-item-heading">
+                    <strong>{admin.organization_name}</strong>
+                    <span className="status">
+                      {admin.llm_api_key_configured ? 'LLM ready' : 'LLM setup needed'}
+                    </span>
+                  </div>
+                  <p>{admin.email}</p>
+                  <small>{admin.llm_model || 'No model configured'}</small>
+                </article>
+              ))}
+              {!admins.length && <p className="empty">No tenant admins have been created.</p>}
+            </div>
+          </section>
+        </div>
+      </main>
+    </div>
+  )
+}
+
 function App() {
   const inviteInterviewId = new URLSearchParams(window.location.search).get('interview_id') || ''
   const [token, setToken] = useState(() =>
@@ -1082,6 +1256,10 @@ function App() {
   const [resumePreview, setResumePreview] = useState(null)
   const [recordingPreview, setRecordingPreview] = useState(null)
   const [reportPreview, setReportPreview] = useState(null)
+  const [adminProfile, setAdminProfile] = useState(null)
+  const [organizationModel, setOrganizationModel] = useState('')
+  const [organizationApiKey, setOrganizationApiKey] = useState('')
+  const [savingOrganizationSettings, setSavingOrganizationSettings] = useState(false)
 
   useEffect(() => {
     if (!toast) return undefined
@@ -1154,6 +1332,7 @@ function App() {
         body: JSON.stringify(login),
       })
       localStorage.setItem('admin_token', body.access_token)
+      setAdminProfile(null)
       setToken(body.access_token)
     } catch (requestError) {
       showToast('error', requestError.message)
@@ -1213,6 +1392,7 @@ function App() {
   const logout = useCallback(() => {
     localStorage.removeItem('admin_token')
     setToken('')
+    setAdminProfile(null)
     setEvents([])
     setSelectedEventId('')
     setKnownCandidates([])
@@ -1222,6 +1402,25 @@ function App() {
     setScoreDetails(null)
     setResumePreview(null)
   }, [])
+
+  useEffect(() => {
+    if (!token || candidateToken) return undefined
+    let active = true
+    api('/auth/admin/me', { headers })
+      .then((profile) => {
+        if (!active) return
+        setAdminProfile(profile)
+        setOrganizationModel(profile.llm_model || '')
+      })
+      .catch((requestError) => {
+        if (!active) return
+        logout()
+        showToast('error', requestError.message)
+      })
+    return () => {
+      active = false
+    }
+  }, [api, candidateToken, headers, logout, token])
 
   const loadEvents = useCallback(async () => {
     try {
@@ -1278,27 +1477,84 @@ function App() {
     }
   }, [api, headers])
 
-  useEffect(() => {
-    if (token && !candidateToken) void loadEvents()
-  }, [candidateToken, loadEvents, token])
+  async function saveOrganizationLLMSettings(event) {
+    event.preventDefault()
+    setSavingOrganizationSettings(true)
+    try {
+      const settings = await api('/admin/llm-settings', {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({
+          model: organizationModel,
+          api_key: organizationApiKey.trim() || null,
+        }),
+      })
+      setAdminProfile((profile) => ({
+        ...profile,
+        llm_model: settings.model,
+        llm_api_key_configured: settings.api_key_configured,
+      }))
+      setOrganizationApiKey('')
+      showToast('success', 'LLM settings saved.')
+    } catch (requestError) {
+      showToast('error', requestError.message)
+    } finally {
+      setSavingOrganizationSettings(false)
+    }
+  }
 
   useEffect(() => {
-    if (token && !candidateToken && selectedEventId) void loadEventDetails(selectedEventId)
-  }, [candidateToken, loadEventDetails, selectedEventId, token])
+    if (token && adminProfile && !candidateToken && !adminProfile.is_super_admin) {
+      void loadEvents()
+    }
+  }, [adminProfile, candidateToken, loadEvents, token])
 
   useEffect(() => {
-    if (token && !candidateToken && selectedEventId) {
+    if (
+      token &&
+      adminProfile &&
+      !adminProfile.is_super_admin &&
+      !candidateToken &&
+      selectedEventId
+    ) {
+      void loadEventDetails(selectedEventId)
+    }
+  }, [adminProfile, candidateToken, loadEventDetails, selectedEventId, token])
+
+  useEffect(() => {
+    if (
+      token &&
+      adminProfile &&
+      !adminProfile.is_super_admin &&
+      !candidateToken &&
+      selectedEventId
+    ) {
       void loadPastInterviews(selectedEventId, pastInterviewSubEventId)
     }
-  }, [candidateToken, loadPastInterviews, pastInterviewSubEventId, selectedEventId, token])
+  }, [
+    adminProfile,
+    candidateToken,
+    loadPastInterviews,
+    pastInterviewSubEventId,
+    selectedEventId,
+    token,
+  ])
 
   useEffect(() => {
-    if (!token || candidateToken || !selectedEventId) return undefined
+    if (
+      !token ||
+      !adminProfile ||
+      adminProfile.is_super_admin ||
+      candidateToken ||
+      !selectedEventId
+    ) {
+      return undefined
+    }
     const intervalId = window.setInterval(() => {
       void loadEventDetails(selectedEventId)
     }, 10000)
     return () => window.clearInterval(intervalId)
-  }, [candidateToken, loadEventDetails, selectedEventId, token])
+  }, [adminProfile, candidateToken, loadEventDetails, selectedEventId, token])
 
   async function createEvent(event) {
     event.preventDefault()
@@ -1777,6 +2033,20 @@ function App() {
     )
   }
 
+  if (!adminProfile) {
+    return (
+      <main className="login-page">
+        <p className="muted" role="status">
+          Loading your admin account…
+        </p>
+      </main>
+    )
+  }
+
+  if (adminProfile.is_super_admin) {
+    return <SuperAdminDashboard token={token} onSignOut={logout} />
+  }
+
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -1804,6 +2074,60 @@ function App() {
         </header>
 
         <Toast toast={toast} onDismiss={() => setToast(null)} />
+
+        <section className="panel organization-llm-panel">
+          <div className="panel-header">
+            <div>
+              <p className="eyebrow">Organization settings</p>
+              <h2>AI model configuration</h2>
+            </div>
+            <span
+              className={`status ${adminProfile.llm_api_key_configured ? 'shortlisted' : 'pending'}`}
+            >
+              {adminProfile.llm_api_key_configured ? 'API key saved' : 'Setup required'}
+            </span>
+          </div>
+          <p className="muted">
+            Configure the model and provider API key for {adminProfile.organization_name}. The key
+            is encrypted at rest and never displayed after saving.
+          </p>
+          <form
+            className="inline-form organization-llm-form"
+            onSubmit={saveOrganizationLLMSettings}
+          >
+            <label>
+              Model
+              <input
+                value={organizationModel}
+                onChange={(event) => setOrganizationModel(event.target.value)}
+                placeholder="provider/model-name"
+                required
+              />
+            </label>
+            <label>
+              Provider API key
+              <input
+                type="password"
+                value={organizationApiKey}
+                onChange={(event) => setOrganizationApiKey(event.target.value)}
+                placeholder={
+                  adminProfile.llm_api_key_configured
+                    ? 'Leave blank to keep the saved key'
+                    : 'Enter your provider API key'
+                }
+                autoComplete="new-password"
+                required={!adminProfile.llm_api_key_configured}
+              />
+            </label>
+            <button
+              className="primary"
+              type="submit"
+              disabled={savingOrganizationSettings || pendingRequests > 0}
+            >
+              {savingOrganizationSettings ? 'Saving…' : 'Save LLM settings'}
+            </button>
+          </form>
+        </section>
 
         <section className="control-row">
           <label className="event-select">

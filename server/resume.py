@@ -9,6 +9,8 @@ from docx import Document
 from pydantic import BaseModel, Field
 from pypdf import PdfReader
 
+from llm_config import LLMSettings, settings_from_environment
+
 
 class ExtractedSkills(BaseModel):
     skills: list[str] = Field(default_factory=list)
@@ -64,16 +66,22 @@ def mock_extract_skills(text: str) -> ExtractedSkills:
     return ExtractedSkills(skills=skills)
 
 
-def extract_skills(text: str) -> ExtractedSkills:
-    mode = os.getenv("LLM_MODE", "mock").lower()
+def extract_skills(
+    text: str,
+    llm_settings: LLMSettings | None = None,
+) -> ExtractedSkills:
+    settings = llm_settings or settings_from_environment()
+    mode = settings.mode
     if mode == "mock":
         return mock_extract_skills(text)
 
-    endpoint = os.getenv("LITELLM_URL")
-    model = os.getenv("LLM_MODEL", "openai/gpt-4o-mini")
-    api_key = os.getenv("LLM_API_KEY")
+    endpoint = settings.endpoint
     if not endpoint:
         raise RuntimeError("LITELLM_URL is required when LLM_MODE is not mock")
+    model = settings.model
+    if not model:
+        raise RuntimeError("An LLM model must be configured")
+    api_key = settings.api_key
 
     prompt = (
         "Identify technical and professional skills explicitly supported by this resume. "

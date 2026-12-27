@@ -805,6 +805,41 @@ input:disabled {
   grid-template-columns: minmax(260px, 0.75fr) minmax(460px, 1.25fr);
   gap: 18px;
 }
+
+.organization-llm-panel {
+  margin-bottom: 18px;
+  padding-bottom: 18px;
+}
+
+.organization-llm-panel > .muted {
+  margin: 14px 20px;
+}
+
+.organization-llm-form {
+  display: grid;
+  grid-template-columns: minmax(180px, 0.8fr) minmax(260px, 1.2fr) auto;
+  align-items: end;
+  gap: 12px;
+  width: auto;
+  margin: 0 20px;
+}
+
+.organization-llm-form label,
+.super-admin-grid .stacked-form label {
+  display: grid;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.super-admin-grid .stacked-form {
+  border-bottom: 0;
+}
+
+.super-admin-grid .list {
+  max-height: 620px;
+}
 .panel {
   min-width: 0;
   border: 1px solid var(--line);
@@ -1171,6 +1206,12 @@ td small {
   .event-select,
   .inline-form {
     width: 100%;
+  }
+  .organization-llm-form {
+    grid-template-columns: 1fr;
+  }
+  .organization-llm-form > button {
+    justify-self: start;
   }
   .candidate-form {
     grid-template-columns: 1fr;

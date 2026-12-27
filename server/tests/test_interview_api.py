@@ -473,6 +473,9 @@ def test_mock_answer_scoring_logs_zero_provider_usage():
 
 def test_provider_usage_is_persisted_without_estimating_missing_cost(monkeypatch):
     class StubScorer:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
         def run(self, *args, **kwargs):
             return AnswerScoringResult(
                 score=AnswerScore(

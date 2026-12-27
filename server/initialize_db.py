@@ -3,26 +3,16 @@ from getpass import getpass
 from pathlib import Path
 
 from dotenv import load_dotenv
-from pydantic import EmailStr, TypeAdapter, ValidationError
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
-DEFAULT_ORGANIZATION = "AI Interview Portal"
-
-
-def prompt_email() -> str:
-    email_adapter = TypeAdapter(EmailStr)
-    while True:
-        email = input("Admin email: ").strip()
-        try:
-            return str(email_adapter.validate_python(email))
-        except ValidationError:
-            print("Enter a valid email address.")
+SUPER_ADMIN_EMAIL = "admin@einterview.com"
+SYSTEM_ORGANIZATION = "System Administration"
 
 
 def prompt_password() -> str:
     while True:
-        password = getpass("Admin password (at least 12 characters): ")
+        password = getpass("Super admin password (at least 12 characters): ")
         if len(password) < 12:
             print("Password must be at least 12 characters.")
             continue
@@ -38,14 +28,14 @@ def initialize_database() -> None:
 
     from alembic import command
     from alembic.config import Config
-    from sqlalchemy import select
+    from sqlalchemy import func, select
 
     from auth import hash_password
     from database import SessionLocal
     from models import Admin, Organization
 
     parser = argparse.ArgumentParser(
-        description="Apply database migrations and create the first admin account."
+        description="Apply database migrations and create the super admin account."
     )
     parser.parse_args()
 
@@ -57,33 +47,43 @@ def initialize_database() -> None:
     print("Checking the database and applying migrations...", flush=True)
     command.upgrade(alembic_config, "head")
 
-    email = prompt_email()
-
     with SessionLocal() as db:
-        existing_admin = db.scalar(select(Admin).where(Admin.email == email))
+        existing_admin = db.scalar(
+            select(Admin).where(func.lower(Admin.email) == SUPER_ADMIN_EMAIL)
+        )
         if existing_admin is not None:
-            print(f"Admin account {email} already exists; no changes made.")
+            if not existing_admin.is_super_admin:
+                existing_admin.is_super_admin = True
+            organization = db.get(Organization, existing_admin.org_id)
+            if organization is not None:
+                organization.name = SYSTEM_ORGANIZATION
+                organization.llm_model = None
+                organization.llm_api_key_encrypted = None
+            db.commit()
+            print(
+                f"Super admin account {SUPER_ADMIN_EMAIL} already exists; "
+                "no password changes made."
+            )
             return
 
-    organization_name = (
-        input(f"Organization name [{DEFAULT_ORGANIZATION}]: ").strip()
-        or DEFAULT_ORGANIZATION
-    )
     password = prompt_password()
 
     with SessionLocal.begin() as db:
-        organization = Organization(name=organization_name)
+        organization = Organization(name=SYSTEM_ORGANIZATION)
         db.add(organization)
         db.flush()
         db.add(
             Admin(
                 org_id=organization.id,
-                email=email,
+                email=SUPER_ADMIN_EMAIL,
                 password_hash=hash_password(password),
+                is_super_admin=True,
             )
         )
 
-    print(f"Database is up to date. Admin account created for {email}.")
+    print(
+        f"Database is up to date. Super admin account created for {SUPER_ADMIN_EMAIL}."
+    )
 
 
 if __name__ == "__main__":

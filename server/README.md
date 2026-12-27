@@ -18,18 +18,22 @@ uv run pyright
 uv run pytest --cov --cov-report=term-missing
 ```
 
-Create a root `.env` from `../.env.example`, configure `DATABASE_URL`, and initialize the schema plus the first admin account:
+Create a root `.env` from `../.env.example`, configure `DATABASE_URL`, and initialize the schema plus the super-admin account:
 
 ```powershell
 uv sync --group dev
 uv run python initialize_db.py
 ```
 
-The script applies all Alembic migrations and prompts for admin credentials. It stores only a password hash and does not reset an existing admin account.
+The script applies all Alembic migrations and prompts for the `admin@einterview.com` super-admin password. It stores only a password hash and does not reset an existing password.
+
+Migration `20261227_0009` intentionally clears existing tenant data while retaining the super-admin account when present. Back up the database before applying it. Supabase Storage objects are outside the database and are not removed by that migration.
 
 ## Event and candidate endpoints
 
-Admins can list/create/update/delete events, manage sub-events, and manage candidates through the `/events`, `/sub-events`, and `/candidates` routes. Candidate profiles are organization-wide and can be assigned to multiple events; every event assignment gets a distinct interview ID and its own resume and score. `GET /events/{event_id}/candidates/{assignment_id}/role-scores` returns the assignment's full-resume score against every sub-event JD in that event. Removing a candidate from an event deletes that assignment, its resume file, and its stored resume embedding, but keeps the shared profile.
+Tenant admins can list/create/update/delete events, manage sub-events, and manage candidates through the `/events`, `/sub-events`, and `/candidates` routes. Each tenant admin has one organization, and all tenant data is scoped to that organization. Candidate profiles can be assigned to multiple events within the same organization. The super admin can create tenant admins through `/admin/admins` but cannot access tenant events or candidates.
+
+Tenant admins configure their provider model and API key using `GET/PUT /admin/llm-settings`. API keys are encrypted at rest with `LLM_CREDENTIAL_ENCRYPTION_KEY`, never returned by the API, and loaded for that tenant’s LLM requests. `LITELLM_URL` is shared across tenants. In `LLM_MODE=litellm`, tenant admins must configure a model and key before AI features can run.
 
 ## Resume upload
 
@@ -89,8 +93,9 @@ In `LLM_MODE=litellm`, the introduction and skill questions are generated throug
 the configured LiteLLM endpoint using structured JSON output and a nonzero
 temperature. Repeated questions are rejected and retried. Each skill always
 progresses from difficulty 1 through 4 before moving to the next skill, regardless
-of earlier answer scores. Configure `LITELLM_URL`, `LLM_MODEL`, and `LLM_API_KEY`
-as required by the endpoint. `LLM_MODE=mock` is intended for local development
+of earlier answer scores. Configure `LITELLM_URL` and
+`LLM_CREDENTIAL_ENCRYPTION_KEY`; each tenant provides its own model and API key.
+`LLM_MODE=mock` is intended for local development
 and tests; it uses fixed sample questions and deterministic bounded answer scores.
 Answer-scoring calls are recorded in `llm_usage` with provider-reported token
 counts and cost. Unavailable provider cost is stored as unknown; mock scoring and

@@ -1,11 +1,11 @@
 from dataclasses import dataclass
 from collections.abc import Sequence
 import json
-import os
 
 import httpx
 from pydantic import BaseModel, Field, ValidationError
 
+from llm_config import LLMSettings, settings_from_environment
 from models import SubEvent
 from resume import ExtractedSkills, extract_skills
 from scoring import cosine_similarity, embed_text, embedding_match_score
@@ -60,8 +60,11 @@ class ResumeProcessingResult:
 
 
 class ResumeParsingAgent:
+    def __init__(self, llm_settings: LLMSettings | None = None) -> None:
+        self.llm_settings = llm_settings or settings_from_environment()
+
     def run(self, resume_text: str) -> ExtractedSkills:
-        return extract_skills(resume_text)
+        return extract_skills(resume_text, self.llm_settings)
 
 
 class RoleAssigningAgent:
@@ -105,8 +108,8 @@ class RoleAssigningAgent:
 
 
 class ResumeProcessingWorkflow:
-    def __init__(self) -> None:
-        self.resume_parser = ResumeParsingAgent()
+    def __init__(self, llm_settings: LLMSettings | None = None) -> None:
+        self.resume_parser = ResumeParsingAgent(llm_settings)
         self.role_assigner = RoleAssigningAgent()
 
     def run(
@@ -143,6 +146,9 @@ class ResumeProcessingWorkflow:
 
 class QuestionGenerator:
     """Generate interview questions from the configured LLM or local mock templates."""
+
+    def __init__(self, llm_settings: LLMSettings | None = None) -> None:
+        self.llm_settings = llm_settings or settings_from_environment()
 
     DIFFICULTY_LABELS = {
         0: "introductory",
@@ -216,7 +222,7 @@ class QuestionGenerator:
         if not is_introduction and difficulty not in range(1, 5):
             raise ValueError("Difficulty must be between 1 and 4")
 
-        if os.getenv("LLM_MODE", "mock").lower() != "mock":
+        if self.llm_settings.mode != "mock":
             return self._generate_with_llm(
                 skill,
                 difficulty,
@@ -275,12 +281,14 @@ class QuestionGenerator:
         existing_embeddings: Sequence[list[float]],
         duplicate_threshold: float,
     ) -> GeneratedQuestion:
-        endpoint = os.getenv("LITELLM_URL")
+        endpoint = self.llm_settings.endpoint
         if not endpoint:
             raise RuntimeError("LITELLM_URL is required for LLM question generation")
 
-        model = os.getenv("LLM_MODEL", "openai/gpt-4o-mini")
-        api_key = os.getenv("LLM_API_KEY")
+        model = self.llm_settings.model
+        if not model:
+            raise RuntimeError("An LLM model must be configured")
+        api_key = self.llm_settings.api_key
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
@@ -571,6 +579,9 @@ class AnswerScoringResult:
 
 
 class AnswerScoringAgent:
+    def __init__(self, llm_settings: LLMSettings | None = None) -> None:
+        self.llm_settings = llm_settings or settings_from_environment()
+
     def run(
         self,
         question: str,
@@ -579,7 +590,7 @@ class AnswerScoringAgent:
         skill: str,
         difficulty: int,
     ) -> AnswerScoringResult:
-        mode = os.getenv("LLM_MODE", "mock").lower()
+        mode = self.llm_settings.mode
         if mode == "mock":
             return AnswerScoringResult(
                 score=mock_score_answer(answer, difficulty),
@@ -588,11 +599,13 @@ class AnswerScoringAgent:
                 cost=0.0,
             )
 
-        endpoint = os.getenv("LITELLM_URL")
-        model = os.getenv("LLM_MODEL", "openai/gpt-4o-mini")
-        api_key = os.getenv("LLM_API_KEY")
+        endpoint = self.llm_settings.endpoint
+        model = self.llm_settings.model
+        api_key = self.llm_settings.api_key
         if not endpoint:
             raise RuntimeError("LITELLM_URL is required when LLM_MODE is not mock")
+        if not model:
+            raise RuntimeError("An LLM model must be configured")
 
         prompt = (
             "Score the candidate's answer from 0 to 100 using this rubric:\n"
