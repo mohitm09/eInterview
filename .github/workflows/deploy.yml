@@ -1,0 +1,112 @@
+name: Deploy
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy API and frontend
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Verify tenant migration is included
+        run: |
+          if [ ! -f server/alembic/versions/20261227_0009_admin_tenancy_and_llm_settings.py ]; then
+            echo "::error::This main commit does not include migration 20261227_0009 required by the database."
+            exit 1
+          fi
+
+      - name: Verify this commit is from a merged pull request to main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          merged_pr_count="$(gh api \
+            -H 'Accept: application/vnd.github+json' \
+            "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
+            --jq '[.[] | select(.base.ref == "main" and .merged_at != null)] | length')"
+          if [ "$merged_pr_count" -eq 0 ]; then
+            echo "::error::Deploy only a commit associated with a pull request merged into main."
+            exit 1
+          fi
+
+      - name: Verify CI passed for this main commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          conclusion="$(gh run list \
+            --workflow ci.yml \
+            --branch main \
+            --commit "$GITHUB_SHA" \
+            --json status,conclusion \
+            --jq '[.[]] | if length == 0 then "" else (.[0] | if .status == "completed" then .conclusion else .status end) end')"
+          if [ "$conclusion" != "success" ]; then
+            echo "::error::The CI workflow must pass for this main-branch commit before deployment."
+            exit 1
+          fi
+
+      - name: Validate deployment settings
+        env:
+          VITE_API_URL: ${{ vars.VITE_API_URL }}
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_PAGES_PROJECT_NAME: ${{ vars.CLOUDFLARE_PAGES_PROJECT_NAME }}
+        run: |
+          missing=0
+          for setting in VITE_API_URL RENDER_DEPLOY_HOOK_URL CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_PAGES_PROJECT_NAME; do
+            if [ -z "${!setting}" ]; then
+              echo "::error::Missing GitHub Actions setting: $setting"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - name: Build frontend
+        working-directory: client
+        env:
+          VITE_API_URL: ${{ vars.VITE_API_URL }}
+        run: |
+          npm ci
+          npm run build
+
+      - name: Trigger Render API deployment
+        env:
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: |
+          if [ -z "$RENDER_DEPLOY_HOOK_URL" ]; then
+            echo "::error::Set the RENDER_DEPLOY_HOOK_URL repository secret."
+            exit 1
+          fi
+          curl --fail --silent --show-error \
+            --request POST "$RENDER_DEPLOY_HOOK_URL" \
+            --output /dev/null
+
+      - name: Deploy frontend to Cloudflare Pages
+        uses: cloudflare/wrangler-action@v3
+        env:
+          CLOUDFLARE_PAGES_PROJECT_NAME: ${{ vars.CLOUDFLARE_PAGES_PROJECT_NAME }}
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy client/dist --project-name "$CLOUDFLARE_PAGES_PROJECT_NAME" --branch main
