@@ -1836,7 +1836,11 @@ def interview_question_response(question: Question) -> InterviewQuestionResponse
     )
 
 
-def update_interview_total_score(db: Session, interview: Interview) -> None:
+def update_interview_total_score(
+    db: Session,
+    interview: Interview,
+    planned_question_count: int,
+) -> None:
     scores = db.scalars(
         select(Answer.score)
         .join(Question, Question.id == Answer.question_id)
@@ -1846,8 +1850,8 @@ def update_interview_total_score(db: Session, interview: Interview) -> None:
         )
     ).all()
     valid_scores = [score for score in scores if score is not None]
-    if valid_scores:
-        interview.total_score = round(sum(valid_scores) / len(valid_scores), 2)
+    if valid_scores and planned_question_count > 0:
+        interview.total_score = round(sum(valid_scores) / planned_question_count, 2)
 
 
 def record_timed_out_answer(
@@ -1871,8 +1875,8 @@ def record_timed_out_answer(
         )
     )
     db.flush()
-    update_interview_total_score(db, interview)
     engine = InterviewEngine(interview_skills(assignment))
+    update_interview_total_score(db, interview, engine.planned_question_count())
     if engine.next_slot(completed_interview_questions(db, interview)) is None:
         interview.ended_at = datetime.now(timezone.utc)
         interview.final_status = "completed"
@@ -2323,8 +2327,8 @@ def submit_interview_answer(
         )
     )
     db.flush()
-    update_interview_total_score(db, interview)
     engine = InterviewEngine(interview_skills(assignment))
+    update_interview_total_score(db, interview, engine.planned_question_count())
     if engine.next_slot(completed_interview_questions(db, interview)) is None:
         interview.ended_at = datetime.now()
         interview.final_status = "completed"
@@ -2364,6 +2368,7 @@ def finish_interview(
         )
     if interview.ended_at is None:
         engine = InterviewEngine(interview_skills(assignment))
+        update_interview_total_score(db, interview, engine.planned_question_count())
         is_complete = (
             current_unanswered_question(db, interview) is None
             and engine.next_slot(completed_interview_questions(db, interview)) is None

@@ -151,7 +151,7 @@ def test_interview_report_and_pdf_match_stored_answers():
     assert body["candidate_name"] == "Test Candidate"
     assert body["role_title"] == "Backend Engineer"
     assert body["resume_score"] == 75.0
-    assert body["total_score"] == answered.json()["score"]
+    assert body["total_score"] == round(answered.json()["score"] / 21, 2)
     assert len(body["questions"]) == 1
     assert body["questions"][0]["answer_text"] == "A complete introduction."
     assert body["questions"][0]["score"] == answered.json()["score"]
@@ -612,3 +612,35 @@ def test_manual_finish_marks_unfinished_interview_incomplete():
         ).json()
         is None
     )
+
+
+def test_early_finish_divides_total_score_by_planned_question_count():
+    question = start_interview()["question"]
+    scores = []
+    for index in range(4):
+        answered = submit_answer(
+            question["id"],
+            text=f"Answer {index + 1} with a clear example and test result.",
+        )
+        assert answered.status_code == 200
+        scores.append(answered.json()["score"])
+        next_response = client.get(
+            f"/interviews/{interview_id}/next-question",
+            headers=candidate_headers,
+        )
+        assert next_response.status_code == 200
+        question = next_response.json()
+
+    finished = client.post(
+        f"/interviews/{interview_id}/finish",
+        headers=candidate_headers,
+    )
+    assert finished.status_code == 200
+    assert finished.json()["final_status"] == "incomplete"
+
+    report = client.get(
+        f"/interviews/{interview_id}/report",
+        headers=candidate_headers,
+    )
+    assert report.status_code == 200
+    assert report.json()["total_score"] == round(sum(scores) / 21, 2)
