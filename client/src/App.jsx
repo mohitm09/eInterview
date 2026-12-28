@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import SpeechRecognition, { useSpeechRecognition } from 'react-speech-recognition'
 import './App.css'
 
 const API_URL = import.meta.env.VITE_API_URL || '/api'
@@ -25,28 +26,6 @@ const INTERVIEW_STATUS_LABELS = {
  * @property {string} [phone]
  * @property {string} [sub_event_id]
  * @property {string} [password]
- */
-
-/**
- * @typedef {{ transcript: string }} RecognitionAlternative
- * @typedef {{ isFinal: boolean, [index: number]: RecognitionAlternative }} RecognitionResult
- * @typedef {{ resultIndex: number, results: ArrayLike<RecognitionResult> }} RecognitionResultEvent
- * @typedef {{
- *   lang: string,
- *   continuous: boolean,
- *   interimResults: boolean,
- *   onresult: ((event: RecognitionResultEvent) => void) | null,
- *   onerror: ((event: { error: string }) => void) | null,
- *   onend: (() => void) | null,
- *   start: () => void,
- *   stop: () => void,
- *   abort: () => void,
- * }} SpeechRecognizer
- * @typedef {new () => SpeechRecognizer} SpeechRecognizerConstructor
- * @typedef {Window & {
- *   SpeechRecognition?: SpeechRecognizerConstructor,
- *   webkitSpeechRecognition?: SpeechRecognizerConstructor,
- * }} SpeechWindow
  */
 
 function Toast({ toast, onDismiss }) {
@@ -132,9 +111,16 @@ function InterviewCallStage({
 }
 
 function CandidateInterview({ token, interviewId, candidateName, onSignOut }) {
+  const {
+    finalTranscript,
+    interimTranscript,
+    listening: recognizing,
+    isMicrophoneAvailable,
+    browserSupportsSpeechRecognition,
+    resetTranscript,
+  } = useSpeechRecognition()
   const [phase, setPhase] = useState('rules')
   const [question, setQuestion] = useState(null)
-  const [answer, setAnswer] = useState('')
   const [history, setHistory] = useState([])
   const [remainingSeconds, setRemainingSeconds] = useState(60)
   const [busy, setBusy] = useState(false)
@@ -144,8 +130,6 @@ function CandidateInterview({ token, interviewId, candidateName, onSignOut }) {
   const [cameraPreviewStream, setCameraPreviewStream] = useState(null)
   const [aiSpeaking, setAiSpeaking] = useState(false)
   const [timerStarting, setTimerStarting] = useState(false)
-  const [recognizing, setRecognizing] = useState(false)
-  const [interimTranscript, setInterimTranscript] = useState('')
   const [speechMessage, setSpeechMessage] = useState('')
   const [error, setError] = useState('')
   const [finalStatus, setFinalStatus] = useState('')
@@ -153,8 +137,7 @@ function CandidateInterview({ token, interviewId, candidateName, onSignOut }) {
   const expiredQuestionId = useRef(null)
   const timerStartingId = useRef(null)
   const timerStartedQuestionId = useRef(null)
-  const recognitionRef = useRef(null)
-  const answerTextRef = useRef('')
+  const dictationQuestionIdRef = useRef(null)
   const activeQuestionIdRef = useRef(null)
   const mediaRecorderRef = useRef(null)
   const recordingStreamsRef = useRef([])
@@ -173,11 +156,6 @@ function CandidateInterview({ token, interviewId, candidateName, onSignOut }) {
   const recordingWasStartedRef = useRef(false)
   const recordingLimitFinishRef = useRef(false)
   const speechSupported = typeof window !== 'undefined' && 'speechSynthesis' in window
-  const recognitionConstructor =
-    typeof window !== 'undefined'
-      ? /** @type {SpeechWindow} */ (window).SpeechRecognition ||
-        /** @type {SpeechWindow} */ (window).webkitSpeechRecognition
-      : undefined
 
   const request = useCallback(
     async (path, options = {}) => {
@@ -386,29 +364,31 @@ function CandidateInterview({ token, interviewId, candidateName, onSignOut }) {
     }
   }
 
-  const showQuestion = useCallback((nextQuestion, completedStatus = 'completed') => {
-    activeQuestionIdRef.current = nextQuestion?.id ?? null
-    setAiSpeaking(false)
-    setAnswer('')
-    answerTextRef.current = ''
-    setInterimTranscript('')
-    setSpeechMessage('')
-    setError('')
-    timerStartedQuestionId.current = nextQuestion?.deadline_at ? nextQuestion.id : null
-    if (!nextQuestion) {
-      setQuestion(null)
-      setFinalStatus(completedStatus || 'completed')
-      setPhase('finished')
-      return
-    }
-    setQuestion(nextQuestion)
-    setRemainingSeconds(
-      nextQuestion.deadline_at
-        ? Math.max(0, Math.ceil((Date.parse(nextQuestion.deadline_at) - Date.now()) / 1000))
-        : 60,
-    )
-    setPhase('interview')
-  }, [])
+  const showQuestion = useCallback(
+    (nextQuestion, completedStatus = 'completed') => {
+      activeQuestionIdRef.current = nextQuestion?.id ?? null
+      dictationQuestionIdRef.current = null
+      resetTranscript()
+      setAiSpeaking(false)
+      setSpeechMessage('')
+      setError('')
+      timerStartedQuestionId.current = nextQuestion?.deadline_at ? nextQuestion.id : null
+      if (!nextQuestion) {
+        setQuestion(null)
+        setFinalStatus(completedStatus || 'completed')
+        setPhase('finished')
+        return
+      }
+      setQuestion(nextQuestion)
+      setRemainingSeconds(
+        nextQuestion.deadline_at
+          ? Math.max(0, Math.ceil((Date.parse(nextQuestion.deadline_at) - Date.now()) / 1000))
+          : 60,
+      )
+      setPhase('interview')
+    },
+    [resetTranscript],
+  )
 
   const loadHistory = useCallback(async () => {
     const result = await request(`/interviews/${encodeURIComponent(interviewId)}/history`)
@@ -447,9 +427,9 @@ function CandidateInterview({ token, interviewId, candidateName, onSignOut }) {
     if (!interviewStartedRef.current || recordingLimitFinishRef.current) return
     recordingLimitFinishRef.current = true
     setBusy(true)
-    stopRecognition()
     if (speechSupported) window.speechSynthesis.cancel()
     try {
+      await stopRecognition()
       const result = await request(`/interviews/${encodeURIComponent(interviewId)}/finish`, {
         method: 'POST',
       })
@@ -481,66 +461,40 @@ function CandidateInterview({ token, interviewId, candidateName, onSignOut }) {
     await loadHistory()
   }, [interviewId, loadHistory, request, showQuestion, stopRecordingAndUpload])
 
-  const stopRecognition = useCallback(() => {
-    recognitionRef.current?.stop()
-    recognitionRef.current = null
-    setRecognizing(false)
-    setInterimTranscript('')
-  }, [])
+  const stopRecognition = useCallback(async () => {
+    const wasListening = recognizing
+    dictationQuestionIdRef.current = null
+    if (wasListening) await SpeechRecognition.abortListening()
+    resetTranscript()
+  }, [recognizing, resetTranscript])
 
   const startDictationForQuestion = useCallback(
     (questionId) => {
       if (
-        !recognitionConstructor ||
+        !browserSupportsSpeechRecognition ||
         activeQuestionIdRef.current !== questionId ||
-        recognitionRef.current
+        dictationQuestionIdRef.current === questionId
       ) {
         return
       }
 
-      const recognition = new recognitionConstructor()
-      recognition.lang = 'en-US'
-      recognition.continuous = true
-      recognition.interimResults = true
-      recognition.onresult = (event) => {
-        if (activeQuestionIdRef.current !== questionId) return
-        let finalTranscript = ''
-        let interim = ''
-        for (let index = event.resultIndex; index < event.results.length; index += 1) {
-          const result = event.results[index]
-          if (result.isFinal) finalTranscript += result[0].transcript
-          else interim += result[0].transcript
+      resetTranscript()
+      dictationQuestionIdRef.current = questionId
+      setError('')
+      void SpeechRecognition.startListening({ continuous: true, language: 'en-US' }).then(() => {
+        if (activeQuestionIdRef.current !== questionId) {
+          dictationQuestionIdRef.current = null
+          void SpeechRecognition.abortListening()
         }
-        if (finalTranscript) {
-          answerTextRef.current = `${answerTextRef.current}${finalTranscript}`
-          setAnswer(answerTextRef.current)
-        }
-        setInterimTranscript(interim)
-      }
-      recognition.onerror = (event) => {
-        if (activeQuestionIdRef.current !== questionId) return
-        setRecognizing(false)
-        setInterimTranscript('')
-        setError(`Speech recognition error: ${event.error}`)
-      }
-      recognition.onend = () => {
-        if (recognitionRef.current !== recognition) return
-        recognitionRef.current = null
-        setRecognizing(false)
-        setInterimTranscript('')
-      }
-      recognitionRef.current = recognition
-      try {
-        recognition.start()
-        setRecognizing(true)
-        setError('')
-      } catch (recognitionError) {
-        recognitionRef.current = null
-        setError(recognitionError.message || 'Speech recognition could not be started.')
-      }
+      })
     },
-    [recognitionConstructor],
+    [browserSupportsSpeechRecognition, resetTranscript],
   )
+
+  useEffect(() => {
+    if (isMicrophoneAvailable || !dictationQuestionIdRef.current) return
+    dictationQuestionIdRef.current = null
+  }, [isMicrophoneAvailable])
 
   const startQuestionTimer = useCallback(
     async (questionId) => {
@@ -625,10 +579,10 @@ function CandidateInterview({ token, interviewId, candidateName, onSignOut }) {
       setRemainingSeconds(seconds)
       if (seconds === 0 && expiredQuestionId.current !== question.id) {
         expiredQuestionId.current = question.id
-        stopRecognition()
         setBusy(true)
         setError('Time expired. Moving to the next question.')
-        void fetchNextQuestion()
+        void stopRecognition()
+          .then(() => fetchNextQuestion())
           .catch((requestError) => setError(requestError.message))
           .finally(() => setBusy(false))
       }
@@ -682,13 +636,13 @@ function CandidateInterview({ token, interviewId, candidateName, onSignOut }) {
 
   async function submitAnswer(event) {
     event.preventDefault()
-    const transcript = answerTextRef.current.trim()
+    const transcript = finalTranscript.trim()
     if (!question || !transcript || busy || !question.deadline_at) return
 
-    stopRecognition()
     setBusy(true)
     setError('')
     try {
+      await stopRecognition()
       await request(`/interviews/${encodeURIComponent(interviewId)}/answer`, {
         method: 'POST',
         body: JSON.stringify({
@@ -716,9 +670,9 @@ function CandidateInterview({ token, interviewId, candidateName, onSignOut }) {
   async function finishInterview() {
     if (busy) return
     setBusy(true)
-    stopRecognition()
     setError('')
     try {
+      await stopRecognition()
       await stopRecordingAndUpload()
       const result = await request(`/interviews/${encodeURIComponent(interviewId)}/finish`, {
         method: 'POST',
@@ -738,7 +692,8 @@ function CandidateInterview({ token, interviewId, candidateName, onSignOut }) {
 
   useEffect(
     () => () => {
-      recognitionRef.current?.abort()
+      dictationQuestionIdRef.current = null
+      void SpeechRecognition.abortListening()
       if (speechSupported) window.speechSynthesis.cancel()
     },
     [speechSupported],
@@ -890,7 +845,7 @@ function CandidateInterview({ token, interviewId, candidateName, onSignOut }) {
               <textarea
                 id="candidate-answer"
                 rows={7}
-                value={answer}
+                value={finalTranscript}
                 readOnly
                 placeholder="Your spoken answer will appear here…"
                 aria-describedby="dictation-status"
@@ -901,13 +856,15 @@ function CandidateInterview({ token, interviewId, candidateName, onSignOut }) {
                 </p>
               )}
               <p id="dictation-status" className="muted" role="status">
-                {!recognitionConstructor
+                {!browserSupportsSpeechRecognition
                   ? 'Speech-to-text is not supported in this browser.'
-                  : !question.deadline_at
-                    ? 'Start the timer to enable dictation.'
-                    : recognizing
-                      ? 'Listening… speak clearly into your microphone.'
-                      : 'Your microphone starts automatically when the timer begins.'}
+                  : !isMicrophoneAvailable
+                    ? 'Microphone access is unavailable. Allow microphone access in your browser settings.'
+                    : !question.deadline_at
+                      ? 'Start the timer to enable dictation.'
+                      : recognizing
+                        ? 'Listening… speak clearly into your microphone.'
+                        : 'Your microphone starts automatically when the timer begins.'}
               </p>
               <div className="candidate-answer-actions">
                 <button
@@ -927,7 +884,10 @@ function CandidateInterview({ token, interviewId, candidateName, onSignOut }) {
                   className="primary"
                   type="submit"
                   disabled={
-                    busy || !question.deadline_at || remainingSeconds === 0 || !answer.trim()
+                    busy ||
+                    !question.deadline_at ||
+                    remainingSeconds === 0 ||
+                    !finalTranscript.trim()
                   }
                 >
                   {busy ? 'Submitting…' : 'Submit answer'}
