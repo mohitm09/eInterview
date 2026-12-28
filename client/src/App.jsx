@@ -1219,6 +1219,7 @@ function App() {
   const [adminProfile, setAdminProfile] = useState(null)
   const [organizationModel, setOrganizationModel] = useState('')
   const [organizationApiKey, setOrganizationApiKey] = useState('')
+  const [supportedLLMModels, setSupportedLLMModels] = useState([])
   const [savingOrganizationSettings, setSavingOrganizationSettings] = useState(false)
 
   useEffect(() => {
@@ -1353,6 +1354,7 @@ function App() {
     localStorage.removeItem('admin_token')
     setToken('')
     setAdminProfile(null)
+    setSupportedLLMModels([])
     setEvents([])
     setSelectedEventId('')
     setKnownCandidates([])
@@ -1463,11 +1465,21 @@ function App() {
     }
   }
 
+  const loadSupportedLLMModels = useCallback(async () => {
+    try {
+      const models = await api('/admin/llm-settings/models', { headers })
+      setSupportedLLMModels(Array.isArray(models) ? models : [])
+    } catch (requestError) {
+      showToast('error', requestError.message)
+    }
+  }, [api, headers])
+
   useEffect(() => {
     if (token && adminProfile && !candidateToken && !adminProfile.is_super_admin) {
       void loadEvents()
+      void loadSupportedLLMModels()
     }
-  }, [adminProfile, candidateToken, loadEvents, token])
+  }, [adminProfile, candidateToken, loadEvents, loadSupportedLLMModels, token])
 
   useEffect(() => {
     if (
@@ -2048,8 +2060,9 @@ function App() {
             </span>
           </div>
           <p className="muted">
-            Configure the model and provider API key for {adminProfile.organization_name}. The key
-            is encrypted at rest and never displayed after saving.
+            Bring your own Groq API key and select a supported model for{' '}
+            {adminProfile.organization_name}. The key and model availability are verified before
+            saving, encrypted at rest, and never displayed after saving.
           </p>
           <form
             className="inline-form organization-llm-form"
@@ -2057,23 +2070,33 @@ function App() {
           >
             <label>
               Model
-              <input
+              <select
                 value={organizationModel}
                 onChange={(event) => setOrganizationModel(event.target.value)}
-                placeholder="provider/model-name"
                 required
-              />
+              >
+                <option value="">Select a model</option>
+                {supportedLLMModels.map((modelOption) => (
+                  <option key={modelOption.id} value={modelOption.id}>
+                    {modelOption.label}
+                  </option>
+                ))}
+                {organizationModel &&
+                  !supportedLLMModels.some(
+                    (modelOption) => modelOption.id === organizationModel,
+                  ) && <option value={organizationModel}>{organizationModel}</option>}
+              </select>
             </label>
             <label>
-              Provider API key
+              Groq API key
               <input
                 type="password"
                 value={organizationApiKey}
                 onChange={(event) => setOrganizationApiKey(event.target.value)}
                 placeholder={
                   adminProfile.llm_api_key_configured
-                    ? 'Leave blank to keep the saved key'
-                    : 'Enter your provider API key'
+                    ? 'Leave blank to keep the saved Groq API key'
+                    : 'Enter your Groq API key (gsk_...)'
                 }
                 autoComplete="new-password"
                 required={!adminProfile.llm_api_key_configured}
@@ -2084,7 +2107,7 @@ function App() {
               type="submit"
               disabled={savingOrganizationSettings || pendingRequests > 0}
             >
-              {savingOrganizationSettings ? 'Saving…' : 'Save LLM settings'}
+              {savingOrganizationSettings ? 'Verifying & saving…' : 'Save LLM settings'}
             </button>
           </form>
         </section>
