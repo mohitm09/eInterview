@@ -1512,22 +1512,6 @@ function App() {
     token,
   ])
 
-  useEffect(() => {
-    if (
-      !token ||
-      !adminProfile ||
-      adminProfile.is_super_admin ||
-      candidateToken ||
-      !selectedEventId
-    ) {
-      return undefined
-    }
-    const intervalId = window.setInterval(() => {
-      void loadEventDetails(selectedEventId)
-    }, 10000)
-    return () => window.clearInterval(intervalId)
-  }, [adminProfile, candidateToken, loadEventDetails, selectedEventId, token])
-
   async function createEvent(event) {
     event.preventDefault()
     setToast(null)
