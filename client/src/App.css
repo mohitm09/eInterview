@@ -817,7 +817,7 @@ input:disabled {
 
 .organization-llm-form {
   display: grid;
-  grid-template-columns: minmax(180px, 0.8fr) minmax(260px, 1.2fr) auto;
+  grid-template-columns: minmax(240px, 1fr) minmax(260px, 1.1fr) auto;
   align-items: end;
   gap: 12px;
   width: auto;

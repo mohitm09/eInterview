@@ -475,6 +475,9 @@ class InterviewEngine:
             (skill, difficulty) for skill in self.skills for difficulty in (1, 2, 3, 4)
         ]
 
+    def planned_question_count(self) -> int:
+        return 1 + len(self.question_slots())
+
     def next_slot(
         self,
         completed_questions: Sequence[CompletedQuestion],

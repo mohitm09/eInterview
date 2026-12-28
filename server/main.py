@@ -42,9 +42,13 @@ from models import (
 )
 from llm_config import (
     LLMConfigurationError,
+    LLMCredentialValidationError,
     LLMSettings,
+    SUPPORTED_GROQ_MODELS,
+    decrypt_api_key,
     encrypt_api_key,
     settings_for_organization,
+    validate_llm_credentials,
 )
 from resume import extract_resume_text
 from scoring import embed_text, shortlist_status_for_score
@@ -110,6 +114,11 @@ class OrganizationLLMSettingsUpdate(BaseModel):
 class OrganizationLLMSettingsResponse(BaseModel):
     model: str | None = None
     api_key_configured: bool
+
+
+class SupportedLLMModelResponse(BaseModel):
+    id: str
+    label: str
 
 
 app.add_middleware(
@@ -408,6 +417,18 @@ def create_tenant_admin(
 
 
 @app.get(
+    "/admin/llm-settings/models",
+    response_model=list[SupportedLLMModelResponse],
+)
+def get_supported_llm_models(
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_admin),
+):
+    tenant_organization_for_principal(principal, db)
+    return [SupportedLLMModelResponse(**model) for model in SUPPORTED_GROQ_MODELS]
+
+
+@app.get(
     "/admin/llm-settings",
     response_model=OrganizationLLMSettingsResponse,
 )
@@ -439,19 +460,45 @@ def update_organization_llm_settings(
             detail="Model cannot be blank",
         )
     api_key = payload.api_key.strip() if payload.api_key is not None else ""
+    encrypted_api_key: str | None = None
     if api_key:
         try:
-            organization.llm_api_key_encrypted = encrypt_api_key(api_key)
+            encrypted_api_key = encrypt_api_key(api_key)
         except RuntimeError as exc:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail=str(exc),
             ) from exc
-    elif not organization.llm_api_key_encrypted:
+        effective_api_key = api_key
+    elif organization.llm_api_key_encrypted:
+        try:
+            effective_api_key = decrypt_api_key(organization.llm_api_key_encrypted)
+        except RuntimeError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(exc),
+            ) from exc
+    else:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="An API key is required for initial LLM setup",
+            detail="A Groq API key is required for initial LLM setup",
         )
+
+    try:
+        validate_llm_credentials(model=model, api_key=effective_api_key)
+    except LLMCredentialValidationError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail=str(exc),
+        ) from exc
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+
+    if encrypted_api_key is not None:
+        organization.llm_api_key_encrypted = encrypted_api_key
     organization.llm_model = model
     db.commit()
     return OrganizationLLMSettingsResponse(
@@ -1789,7 +1836,11 @@ def interview_question_response(question: Question) -> InterviewQuestionResponse
     )
 
 
-def update_interview_total_score(db: Session, interview: Interview) -> None:
+def update_interview_total_score(
+    db: Session,
+    interview: Interview,
+    planned_question_count: int,
+) -> None:
     scores = db.scalars(
         select(Answer.score)
         .join(Question, Question.id == Answer.question_id)
@@ -1799,8 +1850,8 @@ def update_interview_total_score(db: Session, interview: Interview) -> None:
         )
     ).all()
     valid_scores = [score for score in scores if score is not None]
-    if valid_scores:
-        interview.total_score = round(sum(valid_scores) / len(valid_scores), 2)
+    if valid_scores and planned_question_count > 0:
+        interview.total_score = round(sum(valid_scores) / planned_question_count, 2)
 
 
 def record_timed_out_answer(
@@ -1824,8 +1875,8 @@ def record_timed_out_answer(
         )
     )
     db.flush()
-    update_interview_total_score(db, interview)
     engine = InterviewEngine(interview_skills(assignment))
+    update_interview_total_score(db, interview, engine.planned_question_count())
     if engine.next_slot(completed_interview_questions(db, interview)) is None:
         interview.ended_at = datetime.now(timezone.utc)
         interview.final_status = "completed"
@@ -2276,8 +2327,8 @@ def submit_interview_answer(
         )
     )
     db.flush()
-    update_interview_total_score(db, interview)
     engine = InterviewEngine(interview_skills(assignment))
+    update_interview_total_score(db, interview, engine.planned_question_count())
     if engine.next_slot(completed_interview_questions(db, interview)) is None:
         interview.ended_at = datetime.now()
         interview.final_status = "completed"
@@ -2317,6 +2368,7 @@ def finish_interview(
         )
     if interview.ended_at is None:
         engine = InterviewEngine(interview_skills(assignment))
+        update_interview_total_score(db, interview, engine.planned_question_count())
         is_complete = (
             current_unanswered_question(db, interview) is None
             and engine.next_slot(completed_interview_questions(db, interview)) is None

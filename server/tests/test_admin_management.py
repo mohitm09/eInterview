@@ -1,3 +1,4 @@
+import httpx
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
@@ -7,7 +8,7 @@ from sqlalchemy.pool import StaticPool
 import models
 from auth import create_access_token, get_db, hash_password
 from database import Base
-from llm_config import settings_for_organization
+from llm_config import SUPPORTED_GROQ_MODELS, settings_for_organization
 from main import app
 
 
@@ -76,6 +77,18 @@ def test_super_admin_creates_isolated_tenant_and_tenant_sets_encrypted_llm_confi
     monkeypatch.setenv("LLM_MODE", "litellm")
     monkeypatch.setenv("LITELLM_URL", "https://llm.example/v1")
 
+    captured_requests: list[tuple[str, dict]] = []
+
+    def fake_get(url, **kwargs):
+        captured_requests.append((url, kwargs))
+        return httpx.Response(
+            200,
+            json={"data": [{"id": "provider/model-a"}, {"id": "openai/gpt-oss-20b"}]},
+            request=httpx.Request("GET", url),
+        )
+
+    monkeypatch.setattr("llm_config.httpx.get", fake_get)
+
     created = create_tenant_admin("first@example.com", "First Organization")
     assert created.status_code == 201
     tenant = created.json()
@@ -92,6 +105,11 @@ def test_super_admin_creates_isolated_tenant_and_tenant_sets_encrypted_llm_confi
         "Authorization": f"Bearer {login.json()['access_token']}",
         "Content-Type": "application/json",
     }
+
+    supported_models = client.get("/admin/llm-settings/models", headers=tenant_headers)
+    assert supported_models.status_code == 200
+    assert supported_models.json() == list(SUPPORTED_GROQ_MODELS)
+
     response = client.put(
         "/admin/llm-settings",
         headers=tenant_headers,
@@ -103,6 +121,11 @@ def test_super_admin_creates_isolated_tenant_and_tenant_sets_encrypted_llm_confi
         "api_key_configured": True,
     }
     assert "secret-tenant-key" not in response.text
+    assert captured_requests[0][0] == "https://llm.example/v1/models"
+    assert (
+        captured_requests[0][1]["headers"]["Authorization"]
+        == "Bearer secret-tenant-key"
+    )
 
     with Session(engine) as db:
         admin = db.get(models.Admin, tenant["id"])
@@ -116,6 +139,62 @@ def test_super_admin_creates_isolated_tenant_and_tenant_sets_encrypted_llm_confi
     settings_view = client.get("/admin/llm-settings", headers=tenant_headers)
     assert settings_view.status_code == 200
     assert "secret-tenant-key" not in settings_view.text
+
+
+def test_llm_settings_rejects_invalid_key_and_unavailable_model_without_saving(
+    monkeypatch,
+):
+    monkeypatch.setenv("LLM_CREDENTIAL_ENCRYPTION_KEY", Fernet.generate_key().decode())
+    monkeypatch.setenv("LLM_MODE", "litellm")
+    monkeypatch.setenv("LITELLM_URL", "https://api.groq.com/openai/v1")
+
+    tenant = create_tenant_admin("verify@example.com", "Verify Organization").json()
+    login = client.post(
+        "/auth/admin/login",
+        json={"email": "verify@example.com", "password": "tenant-admin-password"},
+    )
+    tenant_headers = {
+        "Authorization": f"Bearer {login.json()['access_token']}",
+        "Content-Type": "application/json",
+    }
+
+    monkeypatch.setattr(
+        "llm_config.httpx.get",
+        lambda url, **kwargs: httpx.Response(401, request=httpx.Request("GET", url)),
+    )
+    bad_key = client.put(
+        "/admin/llm-settings",
+        headers=tenant_headers,
+        json={"model": "openai/gpt-oss-20b", "api_key": "bad-groq-key"},
+    )
+    assert bad_key.status_code == 400
+    assert "Invalid Groq API key" in bad_key.json()["detail"]
+
+    with Session(engine) as db:
+        org = db.get(models.Organization, tenant["organization_id"])
+        assert org.llm_model is None
+        assert org.llm_api_key_encrypted is None
+
+    monkeypatch.setattr(
+        "llm_config.httpx.get",
+        lambda url, **kwargs: httpx.Response(
+            200,
+            json={"data": [{"id": "openai/gpt-oss-20b"}]},
+            request=httpx.Request("GET", url),
+        ),
+    )
+    unavailable_model = client.put(
+        "/admin/llm-settings",
+        headers=tenant_headers,
+        json={"model": "openai/gpt-oss-120b", "api_key": "valid-groq-key"},
+    )
+    assert unavailable_model.status_code == 400
+    assert "not available" in unavailable_model.json()["detail"]
+
+    with Session(engine) as db:
+        org = db.get(models.Organization, tenant["organization_id"])
+        assert org.llm_model is None
+        assert org.llm_api_key_encrypted is None
 
 
 def test_tenant_admin_cannot_access_another_tenant_or_admin_management():

@@ -54,4 +54,71 @@ describe('App authentication portal', () => {
     expect(screen.getByLabelText('Admin email')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Create admin' })).toBeInTheDocument()
   })
+
+  it('shows Groq API key instructions and supported model dropdown for tenant admins', async () => {
+    window.localStorage.setItem('admin_token', 'tenant-token')
+    const fetchMock = vi.fn(async (url, options) => {
+      const target = String(url)
+      if (target.endsWith('/auth/admin/me')) {
+        return new Response(
+          JSON.stringify({
+            id: 2,
+            email: 'owner@example.com',
+            role: 'admin',
+            is_super_admin: false,
+            organization_name: 'Example Org',
+            llm_model: null,
+            llm_api_key_configured: false,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      if (target.endsWith('/admin/llm-settings/models')) {
+        return new Response(
+          JSON.stringify([
+            { id: 'openai/gpt-oss-20b', label: 'OpenAI GPT-OSS 20B (openai/gpt-oss-20b)' },
+            { id: 'openai/gpt-oss-120b', label: 'OpenAI GPT-OSS 120B (openai/gpt-oss-120b)' },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      if (target.endsWith('/admin/llm-settings') && options?.method === 'PUT') {
+        return new Response(
+          JSON.stringify({ model: 'openai/gpt-oss-20b', api_key_configured: true }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    render(<App />)
+
+    expect(await screen.findByText(/Bring your own Groq API key/i)).toBeInTheDocument()
+    const modelSelect = screen.getByLabelText('Model')
+    expect(modelSelect.tagName).toBe('SELECT')
+    expect(
+      await screen.findByRole('option', { name: 'OpenAI GPT-OSS 20B (openai/gpt-oss-20b)' }),
+    ).toBeInTheDocument()
+
+    const keyInput = screen.getByLabelText('Groq API key')
+    expect(keyInput).toHaveAttribute('placeholder', 'Enter your Groq API key (gsk_...)')
+
+    fireEvent.change(modelSelect, { target: { value: 'openai/gpt-oss-20b' } })
+    fireEvent.change(keyInput, { target: { value: 'gsk_test_key' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save LLM settings' }))
+
+    expect(await screen.findByText('LLM settings saved.')).toBeInTheDocument()
+    const putCall = fetchMock.mock.calls.find(
+      ([url, options]) => String(url).endsWith('/admin/llm-settings') && options?.method === 'PUT',
+    )
+    expect(putCall).toBeTruthy()
+    expect(JSON.parse(putCall[1].body)).toEqual({
+      model: 'openai/gpt-oss-20b',
+      api_key: 'gsk_test_key',
+    })
+  })
 })
