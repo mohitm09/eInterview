@@ -240,9 +240,9 @@ function CandidateInterview({ token, interviewId, candidateName, onSignOut }) {
         autoGainControl: true,
       },
       video: {
-        width: { ideal: 160 },
-        height: { ideal: 90 },
-        frameRate: { ideal: 1, max: 1 },
+        width: { ideal: 640 },
+        height: { ideal: 360 },
+        frameRate: { ideal: 24, max: 30 },
       },
     })
     setCameraPreviewStream(cameraStream)
