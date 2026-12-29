@@ -33,6 +33,19 @@ QUESTION_DIFFICULTY_DISPLAY: dict[int, str] = {
     3: "Hard",
     4: "Difficult",
 }
+QUESTION_DURATION_SECONDS: dict[int, int] = {
+    0: 60,
+    1: 60,
+    2: 60,
+    3: 90,
+    4: 120,
+}
+
+
+def duration_seconds_for_difficulty(difficulty: int, skill: str | None = None) -> int:
+    if skill == INTRODUCTION_SKILL or difficulty == 0:
+        return 60
+    return QUESTION_DURATION_SECONDS.get(difficulty, 60)
 
 
 def max_score_for_difficulty(difficulty: int, skill: str | None = None) -> float:

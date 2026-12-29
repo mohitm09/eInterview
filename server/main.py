@@ -63,6 +63,7 @@ from agents import (
     QuestionGenerator,
     ResumeProcessingWorkflow,
     RoleAssigningAgent,
+    duration_seconds_for_difficulty,
     is_introduction_question,
     max_score_for_difficulty,
 )
@@ -785,6 +786,7 @@ class InterviewQuestionResponse(BaseModel):
     difficulty: int
     text: str
     deadline_at: datetime | None = None
+    duration_seconds: int = INTERVIEW_QUESTION_SECONDS
 
 
 class QuestionTimerResponse(BaseModel):
@@ -827,6 +829,7 @@ class InterviewHistoryItem(BaseModel):
     answer_text: str | None = None
     score: float | None = None
     max_score: float | None = None
+    duration_seconds: int = INTERVIEW_QUESTION_SECONDS
     justification: str | None = None
     time_taken: int | None = None
 
@@ -839,6 +842,7 @@ class InterviewReportItem(BaseModel):
     answer_text: str | None = None
     score: float | None = None
     max_score: float | None = None
+    duration_seconds: int = INTERVIEW_QUESTION_SECONDS
     justification: str | None = None
     time_taken: int | None = None
 
@@ -1965,13 +1969,15 @@ def activate_question_timer(db: Session, question: Question) -> datetime:
         asked_at = question.asked_at
     if asked_at is None:
         raise RuntimeError("Question timer could not be initialized")
-    return as_utc(asked_at) + timedelta(seconds=INTERVIEW_QUESTION_SECONDS)
+    duration = duration_seconds_for_difficulty(question.difficulty, question.skill)
+    return as_utc(asked_at) + timedelta(seconds=duration)
 
 
 def question_deadline(question: Question) -> datetime | None:
     if question.asked_at is None:
         return None
-    return as_utc(question.asked_at) + timedelta(seconds=INTERVIEW_QUESTION_SECONDS)
+    duration = duration_seconds_for_difficulty(question.difficulty, question.skill)
+    return as_utc(question.asked_at) + timedelta(seconds=duration)
 
 
 def interview_question_response(question: Question) -> InterviewQuestionResponse:
@@ -1981,6 +1987,9 @@ def interview_question_response(question: Question) -> InterviewQuestionResponse
         difficulty=question.difficulty,
         text=question.text,
         deadline_at=question_deadline(question),
+        duration_seconds=duration_seconds_for_difficulty(
+            question.difficulty, question.skill
+        ),
     )
 
 
@@ -2026,7 +2035,9 @@ def record_timed_out_answer(
                 if is_intro
                 else "Time expired before an answer was submitted."
             ),
-            time_taken=INTERVIEW_QUESTION_SECONDS,
+            time_taken=duration_seconds_for_difficulty(
+                question.difficulty, question.skill
+            ),
         )
     )
     db.flush()
@@ -2238,7 +2249,9 @@ def start_question_timer(
     deadline = activate_question_timer(db, question)
     return QuestionTimerResponse(
         deadline_at=deadline,
-        duration_seconds=INTERVIEW_QUESTION_SECONDS,
+        duration_seconds=duration_seconds_for_difficulty(
+            question.difficulty, question.skill
+        ),
     )
 
 
@@ -2356,6 +2369,9 @@ def interview_history(
                 if is_introduction_question(question.skill, question.difficulty)
                 else max_score_for_difficulty(question.difficulty, question.skill)
             ),
+            duration_seconds=duration_seconds_for_difficulty(
+                question.difficulty, question.skill
+            ),
             justification=answer.justification if answer is not None else None,
             time_taken=answer.time_taken if answer is not None else None,
         )
@@ -2428,15 +2444,13 @@ def submit_interview_answer(
             status_code=status.HTTP_409_CONFLICT,
             detail="Question time expired; request the next question",
         )
+    duration = duration_seconds_for_difficulty(question.difficulty, question.skill)
     time_taken = min(
-        INTERVIEW_QUESTION_SECONDS,
+        duration,
         max(
             0,
             int(
-                (
-                    received_at
-                    - (deadline - timedelta(seconds=INTERVIEW_QUESTION_SECONDS))
-                ).total_seconds()
+                (received_at - (deadline - timedelta(seconds=duration))).total_seconds()
             ),
         ),
     )
@@ -2586,6 +2600,9 @@ def build_interview_report(
                 None
                 if is_introduction_question(question.skill, question.difficulty)
                 else max_score_for_difficulty(question.difficulty, question.skill)
+            ),
+            duration_seconds=duration_seconds_for_difficulty(
+                question.difficulty, question.skill
             ),
             justification=answer.justification if answer is not None else None,
             time_taken=answer.time_taken if answer is not None else None,
