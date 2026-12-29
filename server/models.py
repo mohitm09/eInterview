@@ -24,6 +24,9 @@ class Organization(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(200))
+    approval_status: Mapped[str] = mapped_column(
+        String(32), default="approved", server_default="approved"
+    )
     llm_model: Mapped[str | None] = mapped_column(String(200))
     llm_api_key_encrypted: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(

@@ -231,3 +231,52 @@ def test_super_admin_can_manage_admins_but_cannot_access_tenant_events():
     assert admins.status_code == 200
     assert [item["email"] for item in admins.json()] == ["first@example.com"]
     assert client.get("/events", headers=super_admin_headers()).status_code == 403
+
+
+def test_organization_self_registration_requires_super_admin_approval():
+    registered = client.post(
+        "/auth/admin/register",
+        json={
+            "organization_name": "Pending Corp",
+            "email": "pending@example.com",
+            "password": "pending-admin-password",
+        },
+    )
+    assert registered.status_code == 201
+    pending_headers = {"Authorization": f"Bearer {registered.json()['access_token']}"}
+
+    profile = client.get("/auth/admin/me", headers=pending_headers)
+    assert profile.status_code == 200
+    assert profile.json()["organization_name"] == "Pending Corp"
+    assert profile.json()["organization_approval_status"] == "pending"
+
+    blocked_events = client.get("/events", headers=pending_headers)
+    assert blocked_events.status_code == 403
+    assert "pending super admin approval" in blocked_events.json()["detail"].lower()
+
+    blocked_llm = client.get("/admin/llm-settings", headers=pending_headers)
+    assert blocked_llm.status_code == 403
+
+    admins = client.get("/admin/admins", headers=super_admin_headers())
+    assert admins.status_code == 200
+    pending_record = admins.json()[0]
+    assert pending_record["organization_name"] == "Pending Corp"
+    assert pending_record["organization_approval_status"] == "pending"
+
+    approved = client.post(
+        f"/admin/organizations/{pending_record['organization_id']}/approve",
+        headers=super_admin_headers(),
+    )
+    assert approved.status_code == 200
+    assert approved.json()["organization_approval_status"] == "approved"
+
+    assert client.get("/events", headers=pending_headers).status_code == 200
+    assert client.get("/admin/llm-settings", headers=pending_headers).status_code == 200
+
+    rejected = client.post(
+        f"/admin/organizations/{pending_record['organization_id']}/reject",
+        headers=super_admin_headers(),
+    )
+    assert rejected.status_code == 200
+    assert rejected.json()["organization_approval_status"] == "rejected"
+    assert client.get("/events", headers=pending_headers).status_code == 403

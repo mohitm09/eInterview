@@ -19,6 +19,30 @@ DEFAULT_INTERVIEW_SKILLS = [
     "Teamwork",
 ]
 INTRODUCTION_SKILL = "Introduction"
+QUESTION_SCORE_WEIGHTS: dict[int, float] = {
+    0: 0.0,
+    1: 20.0,
+    2: 20.0,
+    3: 30.0,
+    4: 30.0,
+}
+QUESTION_DIFFICULTY_DISPLAY: dict[int, str] = {
+    0: "Introduction",
+    1: "Easy",
+    2: "Medium",
+    3: "Hard",
+    4: "Difficult",
+}
+
+
+def max_score_for_difficulty(difficulty: int, skill: str | None = None) -> float:
+    if skill == INTRODUCTION_SKILL or difficulty == 0:
+        return 0.0
+    return QUESTION_SCORE_WEIGHTS.get(difficulty, 0.0)
+
+
+def is_introduction_question(skill: str, difficulty: int) -> bool:
+    return skill == INTRODUCTION_SKILL or difficulty == 0
 
 
 @dataclass(frozen=True)
@@ -37,7 +61,7 @@ class GeneratedQuestionContent(BaseModel):
 class CompletedQuestion:
     skill: str
     difficulty: int
-    score: float
+    score: float | None
 
 
 @dataclass(frozen=True)
@@ -544,6 +568,13 @@ class AnswerScore(BaseModel):
 
 
 def mock_score_answer(answer: str, difficulty: int = 1) -> AnswerScore:
+    max_score = max_score_for_difficulty(difficulty)
+    if max_score <= 0:
+        return AnswerScore(
+            score=0.0,
+            justification="Introduction question is not scored.",
+        )
+
     text = answer.strip()
     if not text:
         return AnswerScore(
@@ -556,19 +587,26 @@ def mock_score_answer(answer: str, difficulty: int = 1) -> AnswerScore:
         marker in text.casefold()
         for marker in ("example", "because", "trade-off", "tradeoff", "test", "result")
     )
-    score = min(100.0, 20.0 + (word_count * 2.0) + (quality_signals * 8.0))
-    score -= max(0, difficulty - 1) * 5.0
-    score = max(0.0, min(100.0, round(score, 2)))
+    normalized = min(100.0, 20.0 + (word_count * 2.0) + (quality_signals * 8.0))
+    normalized -= max(0, difficulty - 1) * 5.0
+    normalized = max(0.0, min(100.0, normalized))
+    score = round((normalized / 100.0) * max_score, 2)
 
-    if score >= 80:
-        justification = "The response is detailed and explains reasoning or outcomes."
-    elif score >= 50:
+    level_label = QUESTION_DIFFICULTY_DISPLAY.get(difficulty, f"Level {difficulty}")
+    if normalized >= 80:
         justification = (
-            "The response is relevant but could be more specific or better supported."
+            f"Awarded {score:g}/{max_score:g} ({level_label}): the response is "
+            "detailed and clearly explains reasoning, examples, or outcomes."
+        )
+    elif normalized >= 50:
+        justification = (
+            f"Awarded {score:g}/{max_score:g} ({level_label}): the response is "
+            "relevant, but could include more concrete detail or supporting reasoning."
         )
     else:
         justification = (
-            "The response is brief and does not sufficiently address the question."
+            f"Awarded {score:g}/{max_score:g} ({level_label}): the response is "
+            "brief and does not sufficiently address the question."
         )
     return AnswerScore(score=score, justification=justification)
 
@@ -593,6 +631,18 @@ class AnswerScoringAgent:
         skill: str,
         difficulty: int,
     ) -> AnswerScoringResult:
+        if is_introduction_question(skill, difficulty):
+            return AnswerScoringResult(
+                score=AnswerScore(
+                    score=0.0,
+                    justification="Introduction question is not scored.",
+                ),
+                input_tokens=0,
+                output_tokens=0,
+                cost=0.0,
+            )
+
+        max_score = max_score_for_difficulty(difficulty, skill)
         mode = self.llm_settings.mode
         if mode == "mock":
             return AnswerScoringResult(
@@ -610,13 +660,20 @@ class AnswerScoringAgent:
         if not model:
             raise RuntimeError("An LLM model must be configured")
 
+        level_label = QUESTION_DIFFICULTY_DISPLAY.get(difficulty, f"Level {difficulty}")
         prompt = (
-            "Score the candidate's answer from 0 to 100 using this rubric:\n"
-            "- 0-39: incorrect or missing\n"
-            "- 40-69: partially correct, relevant, limited detail\n"
-            "- 70-84: correct and reasonably detailed\n"
-            "- 85-100: excellent, specific, and well justified\n"
-            f"Skill: {skill}\nDifficulty: {difficulty}/4\n"
+            f"Score the candidate's answer from 0 to {max_score:g} "
+            f"(this is a {level_label} question worth {max_score:g} points).\n"
+            "Use this weighted rubric as a percentage of the maximum points:\n"
+            "- 0%-39% of max: incorrect, off-topic, or missing\n"
+            "- 40%-69% of max: partially correct, relevant, limited detail\n"
+            "- 70%-84% of max: correct and reasonably detailed\n"
+            "- 85%-100% of max: excellent, specific, and well justified\n"
+            "Write a clear, proper justification (2-4 sentences) explaining what "
+            "the candidate did well, what was missing or could be improved, and "
+            f"why the awarded score out of {max_score:g} is fair.\n"
+            f"Skill: {skill}\nDifficulty: {difficulty}/4 ({level_label})\n"
+            f"Maximum points: {max_score:g}\n"
             f"Question: {question}\n"
             f"Candidate answer: {answer}"
         )
@@ -636,8 +693,10 @@ class AnswerScoringAgent:
                             {
                                 "role": "system",
                                 "content": (
-                                    "Act as an interview answer evaluator. Return only "
-                                    "the required JSON response."
+                                    "Act as an interview answer evaluator. Score strictly "
+                                    f"within 0 to {max_score:g} and provide a concrete, "
+                                    "evidence-based justification. Return only the "
+                                    "required JSON response."
                                 ),
                             },
                             {"role": "user", "content": prompt},
@@ -656,7 +715,7 @@ class AnswerScoringAgent:
                                         "score": {
                                             "type": "number",
                                             "minimum": 0,
-                                            "maximum": 100,
+                                            "maximum": max_score,
                                         },
                                         "justification": {"type": "string"},
                                     },
@@ -672,10 +731,15 @@ class AnswerScoringAgent:
                 data = response.json()
                 content = data["choices"][0]["message"]["content"]
                 score = AnswerScore.model_validate_json(content)
+                if score.score < 0 or score.score > max_score:
+                    raise ValueError(f"Score {score.score} is outside 0..{max_score:g}")
                 usage = data.get("usage") or {}
                 reported_cost = usage.get("cost")
                 return AnswerScoringResult(
-                    score=score,
+                    score=AnswerScore(
+                        score=round(score.score, 2),
+                        justification=score.justification.strip(),
+                    ),
                     input_tokens=int(usage.get("prompt_tokens", 0)),
                     output_tokens=int(usage.get("completion_tokens", 0)),
                     cost=float(reported_cost) if reported_cost is not None else None,
@@ -683,6 +747,7 @@ class AnswerScoringAgent:
             except (
                 httpx.HTTPError,
                 KeyError,
+                ValueError,
                 json.JSONDecodeError,
                 ValidationError,
             ) as exc:

@@ -516,6 +516,46 @@ button {
   grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
+.portal-switch-group {
+  display: grid;
+  gap: 8px;
+  margin-top: 18px;
+}
+.portal-switch-group .portal-switch {
+  margin: 0 auto;
+}
+.status-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.status.approval-pending {
+  background: #fef3c7;
+  color: #92400e;
+}
+.status.approval-approved {
+  background: #dcfce7;
+  color: #166534;
+}
+.status.approval-rejected {
+  background: #fee2e2;
+  color: #991b1b;
+}
+.approval-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+.approval-actions button {
+  padding: 8px 14px;
+  font-size: 13px;
+}
+.candidate-report-questions {
+  margin: 18px 0;
+  max-height: 460px;
+  overflow-y: auto;
+  text-align: left;
+}
 .report-question-list {
   display: grid;
   gap: 12px;

@@ -174,33 +174,46 @@ def test_interview_engine_can_generate_unique_questions_for_full_interview():
 
 
 def test_mock_answer_scoring_is_structured_and_bounded():
+    intro = mock_score_answer("Hello, I am an engineer.", 0)
     poor = mock_score_answer("I know it.", 1)
-    strong = mock_score_answer(
+    strong_easy = mock_score_answer(
         "I would use an example, test the result, explain the trade-off, "
         "and measure the outcome because each constraint affects the implementation.",
-        2,
+        1,
+    )
+    strong_hard = mock_score_answer(
+        "I would use an example, test the result, explain the trade-off, "
+        "and measure the outcome because each constraint affects the implementation.",
+        3,
     )
 
-    assert 0 <= poor.score <= 100
+    assert intro.score == 0
+    assert "not scored" in intro.justification.lower()
+    assert 0 <= poor.score <= 20
     assert poor.justification
-    assert strong.score > poor.score
-    assert 0 <= strong.score <= 100
+    assert strong_easy.score > poor.score
+    assert 0 <= strong_easy.score <= 20
+    assert 0 <= strong_hard.score <= 30
 
 
 def test_answer_scoring_retries_invalid_provider_json(monkeypatch):
     monkeypatch.setenv("LLM_MODE", "litellm")
     monkeypatch.setenv("LITELLM_URL", "https://llm.example/v1")
     attempts = 0
+    captured_max = None
 
     def fake_post(*args, **kwargs):
-        nonlocal attempts
+        nonlocal attempts, captured_max
         attempts += 1
+        captured_max = kwargs["json"]["response_format"]["json_schema"]["schema"][
+            "properties"
+        ]["score"]["maximum"]
         content = (
             "not json"
             if attempts == 1
             else json.dumps(
                 {
-                    "score": 82,
+                    "score": 16,
                     "justification": "The answer is relevant and well explained.",
                 }
             )
@@ -228,7 +241,8 @@ def test_answer_scoring_retries_invalid_provider_json(monkeypatch):
     )
 
     assert attempts == 2
-    assert result.score.score == 82
+    assert captured_max == 20.0
+    assert result.score.score == 16
     assert result.input_tokens == 40
     assert result.output_tokens == 15
 

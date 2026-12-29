@@ -138,9 +138,22 @@ def test_admin_past_interviews_support_event_and_sub_event_filters():
 
 
 def test_interview_report_and_pdf_match_stored_answers():
-    question = start_interview()["question"]
-    answered = submit_answer(question["id"], text="A complete introduction.")
+    intro = start_interview()["question"]
+    intro_answered = submit_answer(intro["id"], text="A complete introduction.")
+    assert intro_answered.status_code == 200
+    assert intro_answered.json()["score"] is None
+    assert "not scored" in intro_answered.json()["justification"].lower()
+
+    first_skill = client.get(
+        f"/interviews/{interview_id}/next-question",
+        headers=candidate_headers,
+    ).json()
+    answered = submit_answer(
+        first_skill["id"],
+        text="I use Python with clear examples, tests, and measured results.",
+    )
     assert answered.status_code == 200
+    assert 0 <= answered.json()["score"] <= 20
 
     report = client.get(
         f"/interviews/{interview_id}/report",
@@ -151,10 +164,14 @@ def test_interview_report_and_pdf_match_stored_answers():
     assert body["candidate_name"] == "Test Candidate"
     assert body["role_title"] == "Backend Engineer"
     assert body["resume_score"] == 75.0
-    assert body["total_score"] == round(answered.json()["score"] / 21, 2)
-    assert len(body["questions"]) == 1
+    assert body["total_score"] == round(answered.json()["score"] / 5, 2)
+    assert len(body["questions"]) == 2
+    assert body["questions"][0]["score"] is None
+    assert body["questions"][0]["max_score"] is None
     assert body["questions"][0]["answer_text"] == "A complete introduction."
-    assert body["questions"][0]["score"] == answered.json()["score"]
+    assert body["questions"][1]["score"] == answered.json()["score"]
+    assert body["questions"][1]["max_score"] == 20.0
+    assert body["questions"][1]["justification"]
 
     admin_report = client.get(
         f"/candidates/{candidate_assignment_id}/report",
@@ -454,8 +471,23 @@ def test_interview_history_contains_saved_question_and_answer():
 
 
 def test_mock_answer_scoring_logs_zero_provider_usage():
-    question = start_interview()["question"]
-    response = submit_answer(question["id"])
+    intro = start_interview()["question"]
+    assert submit_answer(intro["id"]).status_code == 200
+    with Session(engine) as db:
+        assert (
+            db.scalar(
+                select(models.LLMUsage).where(
+                    models.LLMUsage.purpose == "answer_validation"
+                )
+            )
+            is None
+        )
+
+    skill_question = client.get(
+        f"/interviews/{interview_id}/next-question",
+        headers=candidate_headers,
+    ).json()
+    response = submit_answer(skill_question["id"])
     assert response.status_code == 200
 
     with Session(engine) as db:
@@ -479,7 +511,7 @@ def test_provider_usage_is_persisted_without_estimating_missing_cost(monkeypatch
         def run(self, *args, **kwargs):
             return AnswerScoringResult(
                 score=AnswerScore(
-                    score=75.0,
+                    score=15.0,
                     justification="The answer is clear and relevant.",
                 ),
                 input_tokens=31,
@@ -488,9 +520,14 @@ def test_provider_usage_is_persisted_without_estimating_missing_cost(monkeypatch
             )
 
     monkeypatch.setattr("main.AnswerScoringAgent", StubScorer)
-    question = start_interview()["question"]
+    intro = start_interview()["question"]
+    assert submit_answer(intro["id"], text="Hello.").status_code == 200
+    skill_question = client.get(
+        f"/interviews/{interview_id}/next-question",
+        headers=candidate_headers,
+    ).json()
 
-    response = submit_answer(question["id"], text="A candidate answer.")
+    response = submit_answer(skill_question["id"], text="A candidate answer.")
 
     assert response.status_code == 200
     with Session(engine) as db:
@@ -523,7 +560,7 @@ def test_next_question_expires_old_question_using_server_time():
         timed_out = db.scalar(
             select(models.Answer).where(models.Answer.question_id == intro["id"])
         )
-        assert timed_out.score == 0
+        assert timed_out.score is None
         assert timed_out.time_taken == 60
 
 
@@ -548,7 +585,7 @@ def test_late_answer_is_rejected_and_saved_as_timeout():
                 models.Answer.question_id == question_data["id"]
             )
         )
-        assert timed_out.score == 0
+        assert timed_out.score is None
         assert timed_out.text == ""
 
 
@@ -614,22 +651,26 @@ def test_manual_finish_marks_unfinished_interview_incomplete():
     )
 
 
-def test_early_finish_divides_total_score_by_planned_question_count():
-    question = start_interview()["question"]
+def test_early_finish_divides_weighted_skill_scores_by_skill_count():
+    intro = start_interview()["question"]
+    intro_answered = submit_answer(intro["id"], text="My background and experience.")
+    assert intro_answered.status_code == 200
+    assert intro_answered.json()["score"] is None
+
     scores = []
     for index in range(4):
-        answered = submit_answer(
-            question["id"],
-            text=f"Answer {index + 1} with a clear example and test result.",
-        )
-        assert answered.status_code == 200
-        scores.append(answered.json()["score"])
         next_response = client.get(
             f"/interviews/{interview_id}/next-question",
             headers=candidate_headers,
         )
         assert next_response.status_code == 200
         question = next_response.json()
+        answered = submit_answer(
+            question["id"],
+            text=f"Answer {index + 1} with a clear example and test result.",
+        )
+        assert answered.status_code == 200
+        scores.append(answered.json()["score"])
 
     finished = client.post(
         f"/interviews/{interview_id}/finish",
@@ -643,4 +684,12 @@ def test_early_finish_divides_total_score_by_planned_question_count():
         headers=candidate_headers,
     )
     assert report.status_code == 200
-    assert report.json()["total_score"] == round(sum(scores) / 21, 2)
+    assert report.json()["total_score"] == round(sum(scores) / 5, 2)
+    assert report.json()["questions"][0]["score"] is None
+    assert [q["max_score"] for q in report.json()["questions"]] == [
+        None,
+        20.0,
+        20.0,
+        30.0,
+        30.0,
+    ]
