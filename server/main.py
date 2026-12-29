@@ -57,10 +57,14 @@ from sqlalchemy.orm import Session
 from agents import (
     AnswerScoringAgent,
     CompletedQuestion,
+    INTRODUCTION_SKILL,
     InterviewEngine,
+    QUESTION_DIFFICULTY_DISPLAY,
     QuestionGenerator,
     ResumeProcessingWorkflow,
     RoleAssigningAgent,
+    is_introduction_question,
+    max_score_for_difficulty,
 )
 from storage import (
     create_recording_signed_url,
@@ -87,8 +91,15 @@ class AdminProfileResponse(BaseModel):
     role: str
     is_super_admin: bool
     organization_name: str
+    organization_approval_status: str = "approved"
     llm_model: str | None = None
     llm_api_key_configured: bool
+
+
+class OrganizationRegisterRequest(BaseModel):
+    organization_name: str = Field(min_length=1, max_length=200)
+    email: EmailStr
+    password: str = Field(min_length=12)
 
 
 class TenantAdminCreateRequest(BaseModel):
@@ -102,6 +113,7 @@ class TenantAdminResponse(BaseModel):
     email: str
     organization_id: int
     organization_name: str
+    organization_approval_status: str = "approved"
     llm_model: str | None = None
     llm_api_key_configured: bool
 
@@ -152,6 +164,55 @@ def admin_login(payload: AdminLoginRequest, db: Session = Depends(get_db)):
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password",
         )
+    return TokenResponse(access_token=create_access_token(str(admin.id), "admin"))
+
+
+@app.post(
+    "/auth/admin/register",
+    response_model=TokenResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def register_organization(
+    payload: OrganizationRegisterRequest,
+    db: Session = Depends(get_db),
+):
+    email = str(payload.email).strip().lower()
+    if email == SUPER_ADMIN_EMAIL:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The super admin email is reserved",
+        )
+    organization_name = payload.organization_name.strip()
+    if not organization_name:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Organization name cannot be blank",
+        )
+    if db.scalar(select(Admin.id).where(func.lower(Admin.email) == email)) is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An admin with this email already exists",
+        )
+
+    organization = Organization(name=organization_name, approval_status="pending")
+    db.add(organization)
+    db.flush()
+    admin = Admin(
+        org_id=organization.id,
+        email=email,
+        password_hash=hash_password(payload.password),
+        is_super_admin=False,
+    )
+    db.add(admin)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An admin with this email already exists",
+        ) from exc
+    db.refresh(admin)
     return TokenResponse(access_token=create_access_token(str(admin.id), "admin"))
 
 
@@ -206,6 +267,22 @@ def require_admin(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Tenant admin access required",
+        )
+    organization = db.get(Organization, admin.org_id)
+    if organization is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Admin organization not found",
+        )
+    if organization.approval_status == "pending":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your organization is pending super admin approval",
+        )
+    if organization.approval_status != "approved":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your organization registration was rejected by the super admin",
         )
     return principal
 
@@ -297,6 +374,7 @@ def admin_me(
         role="super_admin" if admin.is_super_admin else "admin",
         is_super_admin=admin.is_super_admin,
         organization_name=organization.name,
+        organization_approval_status=organization.approval_status,
         llm_model=organization.llm_model,
         llm_api_key_configured=bool(organization.llm_api_key_encrypted),
     )
@@ -317,6 +395,16 @@ def tenant_organization_for_principal(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Admin organization not found",
+        )
+    if organization.approval_status == "pending":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your organization is pending super admin approval",
+        )
+    if organization.approval_status != "approved":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Your organization registration was rejected by the super admin",
         )
     return organization
 
@@ -351,11 +439,72 @@ def list_tenant_admins(
             email=admin.email,
             organization_id=organization.id,
             organization_name=organization.name,
+            organization_approval_status=organization.approval_status,
             llm_model=organization.llm_model,
             llm_api_key_configured=bool(organization.llm_api_key_encrypted),
         )
         for admin, organization in records
     ]
+
+
+def _set_organization_approval_status(
+    org_id: int,
+    approval_status: str,
+    db: Session,
+) -> TenantAdminResponse:
+    organization = db.get(Organization, org_id)
+    if organization is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Organization not found",
+        )
+    admin = db.scalar(
+        select(Admin).where(
+            Admin.org_id == organization.id,
+            Admin.is_super_admin.is_(False),
+        )
+    )
+    if admin is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Tenant admin not found for organization",
+        )
+    organization.approval_status = approval_status
+    db.commit()
+    db.refresh(organization)
+    return TenantAdminResponse(
+        id=admin.id,
+        email=admin.email,
+        organization_id=organization.id,
+        organization_name=organization.name,
+        organization_approval_status=organization.approval_status,
+        llm_model=organization.llm_model,
+        llm_api_key_configured=bool(organization.llm_api_key_encrypted),
+    )
+
+
+@app.post(
+    "/admin/organizations/{org_id}/approve",
+    response_model=TenantAdminResponse,
+)
+def approve_organization(
+    org_id: int,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_super_admin),
+):
+    return _set_organization_approval_status(org_id, "approved", db)
+
+
+@app.post(
+    "/admin/organizations/{org_id}/reject",
+    response_model=TenantAdminResponse,
+)
+def reject_organization(
+    org_id: int,
+    db: Session = Depends(get_db),
+    principal: Principal = Depends(require_super_admin),
+):
+    return _set_organization_approval_status(org_id, "rejected", db)
 
 
 @app.post(
@@ -411,6 +560,7 @@ def create_tenant_admin(
         email=admin.email,
         organization_id=organization.id,
         organization_name=organization.name,
+        organization_approval_status=organization.approval_status,
         llm_model=organization.llm_model,
         llm_api_key_configured=False,
     )
@@ -658,7 +808,7 @@ class InterviewAnswerRequest(BaseModel):
 class InterviewAnswerResponse(BaseModel):
     answer_id: int
     question_id: int
-    score: float
+    score: float | None = None
     justification: str
     time_taken: int | None = None
 
@@ -676,6 +826,7 @@ class InterviewHistoryItem(BaseModel):
     question_text: str
     answer_text: str | None = None
     score: float | None = None
+    max_score: float | None = None
     justification: str | None = None
     time_taken: int | None = None
 
@@ -687,6 +838,7 @@ class InterviewReportItem(BaseModel):
     question_text: str
     answer_text: str | None = None
     score: float | None = None
+    max_score: float | None = None
     justification: str | None = None
     time_taken: int | None = None
 
@@ -1773,16 +1925,12 @@ def completed_interview_questions(
     records = db.execute(
         select(Question.skill, Question.difficulty, Answer.score)
         .join(Answer, Answer.question_id == Question.id)
-        .where(
-            Question.interview_id == interview.id,
-            Answer.score.is_not(None),
-        )
+        .where(Question.interview_id == interview.id)
         .order_by(Question.id)
     ).all()
     return [
         CompletedQuestion(skill=skill, difficulty=difficulty, score=score)
         for skill, difficulty, score in records
-        if score is not None
     ]
 
 
@@ -1839,19 +1987,21 @@ def interview_question_response(question: Question) -> InterviewQuestionResponse
 def update_interview_total_score(
     db: Session,
     interview: Interview,
-    planned_question_count: int,
+    skill_count: int,
 ) -> None:
     scores = db.scalars(
         select(Answer.score)
         .join(Question, Question.id == Answer.question_id)
         .where(
             Question.interview_id == interview.id,
+            Question.difficulty > 0,
+            Question.skill != INTRODUCTION_SKILL,
             Answer.score.is_not(None),
         )
     ).all()
     valid_scores = [score for score in scores if score is not None]
-    if valid_scores and planned_question_count > 0:
-        interview.total_score = round(sum(valid_scores) / planned_question_count, 2)
+    if valid_scores and skill_count > 0:
+        interview.total_score = round(sum(valid_scores) / skill_count, 2)
 
 
 def record_timed_out_answer(
@@ -1865,18 +2015,23 @@ def record_timed_out_answer(
         is not None
     ):
         return
+    is_intro = is_introduction_question(question.skill, question.difficulty)
     db.add(
         Answer(
             question_id=question.id,
             text="",
-            score=0.0,
-            justification="Time expired before an answer was submitted.",
+            score=None if is_intro else 0.0,
+            justification=(
+                "Introduction question is not scored (time expired)."
+                if is_intro
+                else "Time expired before an answer was submitted."
+            ),
             time_taken=INTERVIEW_QUESTION_SECONDS,
         )
     )
     db.flush()
     engine = InterviewEngine(interview_skills(assignment))
-    update_interview_total_score(db, interview, engine.planned_question_count())
+    update_interview_total_score(db, interview, len(engine.skills))
     if engine.next_slot(completed_interview_questions(db, interview)) is None:
         interview.ended_at = datetime.now(timezone.utc)
         interview.final_status = "completed"
@@ -2196,6 +2351,11 @@ def interview_history(
             question_text=question.text,
             answer_text=answer.text if answer is not None else None,
             score=answer.score if answer is not None else None,
+            max_score=(
+                None
+                if is_introduction_question(question.skill, question.difficulty)
+                else max_score_for_difficulty(question.difficulty, question.skill)
+            ),
             justification=answer.justification if answer is not None else None,
             time_taken=answer.time_taken if answer is not None else None,
         )
@@ -2281,54 +2441,66 @@ def submit_interview_answer(
         ),
     )
 
-    try:
-        result = AnswerScoringAgent(llm_settings_for_assignment(db, assignment)).run(
-            question.text,
-            payload.text,
-            skill=question.skill,
-            difficulty=question.difficulty,
+    if is_introduction_question(question.skill, question.difficulty):
+        answer = Answer(
+            question_id=question.id,
+            text=payload.text.strip(),
+            score=None,
+            justification="Introduction question is not scored.",
+            time_taken=time_taken,
         )
-    except LLMConfigurationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=str(exc),
-        ) from exc
-    except httpx.HTTPStatusError as exc:
-        provider_detail = exc.response.text[:500] or "No response details"
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=(
-                f"Answer scoring provider returned HTTP "
-                f"{exc.response.status_code}: {provider_detail}"
-            ),
-        ) from exc
-    except RuntimeError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=str(exc),
-        ) from exc
+        db.add(answer)
+    else:
+        try:
+            result = AnswerScoringAgent(
+                llm_settings_for_assignment(db, assignment)
+            ).run(
+                question.text,
+                payload.text,
+                skill=question.skill,
+                difficulty=question.difficulty,
+            )
+        except LLMConfigurationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(exc),
+            ) from exc
+        except httpx.HTTPStatusError as exc:
+            provider_detail = exc.response.text[:500] or "No response details"
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=(
+                    f"Answer scoring provider returned HTTP "
+                    f"{exc.response.status_code}: {provider_detail}"
+                ),
+            ) from exc
+        except RuntimeError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=str(exc),
+            ) from exc
 
-    answer = Answer(
-        question_id=question.id,
-        text=payload.text.strip(),
-        score=result.score.score,
-        justification=result.score.justification,
-        time_taken=time_taken,
-    )
-    db.add(answer)
-    db.add(
-        LLMUsage(
-            interview_id=interview.id,
-            purpose="answer_validation",
-            input_tokens=result.input_tokens,
-            output_tokens=result.output_tokens,
-            embedding_tokens=0,
-            cost=result.cost,
+        answer = Answer(
+            question_id=question.id,
+            text=payload.text.strip(),
+            score=result.score.score,
+            justification=result.score.justification,
+            time_taken=time_taken,
         )
-    )
+        db.add(answer)
+        db.add(
+            LLMUsage(
+                interview_id=interview.id,
+                purpose="answer_validation",
+                input_tokens=result.input_tokens,
+                output_tokens=result.output_tokens,
+                embedding_tokens=0,
+                cost=result.cost,
+            )
+        )
     db.flush()
     engine = InterviewEngine(interview_skills(assignment))
-    update_interview_total_score(db, interview, engine.planned_question_count())
+    update_interview_total_score(db, interview, len(engine.skills))
     if engine.next_slot(completed_interview_questions(db, interview)) is None:
         interview.ended_at = datetime.now()
         interview.final_status = "completed"
@@ -2338,7 +2510,7 @@ def submit_interview_answer(
     return InterviewAnswerResponse(
         answer_id=answer.id,
         question_id=answer.question_id,
-        score=answer.score or 0.0,
+        score=answer.score,
         justification=answer.justification or "",
         time_taken=answer.time_taken,
     )
@@ -2368,7 +2540,7 @@ def finish_interview(
         )
     if interview.ended_at is None:
         engine = InterviewEngine(interview_skills(assignment))
-        update_interview_total_score(db, interview, engine.planned_question_count())
+        update_interview_total_score(db, interview, len(engine.skills))
         is_complete = (
             current_unanswered_question(db, interview) is None
             and engine.next_slot(completed_interview_questions(db, interview)) is None
@@ -2410,6 +2582,11 @@ def build_interview_report(
             question_text=question.text,
             answer_text=answer.text if answer is not None else None,
             score=answer.score if answer is not None else None,
+            max_score=(
+                None
+                if is_introduction_question(question.skill, question.difficulty)
+                else max_score_for_difficulty(question.difficulty, question.skill)
+            ),
             justification=answer.justification if answer is not None else None,
             time_taken=answer.time_taken if answer is not None else None,
         )
@@ -2461,7 +2638,7 @@ def build_interview_report_pdf(report: InterviewReportResponse) -> BytesIO:
             styles["Normal"],
         ),
         Paragraph(
-            f"<b>Interview score:</b> {report.total_score:.1f}"
+            f"<b>Interview score:</b> {report.total_score:.1f} / 100"
             if report.total_score is not None
             else "<b>Interview score:</b> Not scored",
             styles["Normal"],
@@ -2470,10 +2647,11 @@ def build_interview_report_pdf(report: InterviewReportResponse) -> BytesIO:
         Paragraph("Questions and answers", styles["Heading2"]),
     ]
     for index, item in enumerate(report.questions, start=1):
+        difficulty_label = QUESTION_DIFFICULTY_DISPLAY.get(
+            item.difficulty, f"Level {item.difficulty}"
+        )
         story.append(
-            Paragraph(
-                f"{index}. {item.skill} - Level {item.difficulty}", styles["Heading3"]
-            )
+            Paragraph(f"{index}. {item.skill} - {difficulty_label}", styles["Heading3"])
         )
         story.append(
             Paragraph(f"<b>Question:</b> {item.question_text}", styles["Normal"])
@@ -2484,11 +2662,21 @@ def build_interview_report_pdf(report: InterviewReportResponse) -> BytesIO:
                 styles["Normal"],
             )
         )
-        score_text = f"{item.score:.1f}" if item.score is not None else "Not scored"
+        if item.max_score is None:
+            score_text = "Not scored (Introduction)"
+        elif item.score is not None:
+            score_text = f"{item.score:.1f} / {item.max_score:g}"
+        else:
+            score_text = "Not scored"
         story.append(Paragraph(f"<b>Score:</b> {score_text}", styles["Normal"]))
+        justification_text = item.justification or (
+            "Introduction question is not scored."
+            if item.max_score is None
+            else "Not available"
+        )
         story.append(
             Paragraph(
-                f"<b>Justification:</b> {item.justification or 'Not available'}",
+                f"<b>Justification:</b> {justification_text}",
                 styles["Normal"],
             )
         )

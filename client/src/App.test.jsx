@@ -121,4 +121,63 @@ describe('App authentication portal', () => {
       api_key: 'gsk_test_key',
     })
   })
+
+  it('lets a new organization register and shows pending approval status', async () => {
+    const fetchMock = vi.fn(async (url, options) => {
+      const target = String(url)
+      if (target.endsWith('/auth/admin/register') && options?.method === 'POST') {
+        return new Response(JSON.stringify({ access_token: 'pending-token' }), {
+          status: 201,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      if (target.endsWith('/auth/admin/me')) {
+        return new Response(
+          JSON.stringify({
+            id: 5,
+            email: 'neworg@example.com',
+            role: 'admin',
+            is_super_admin: false,
+            organization_name: 'New Org',
+            organization_approval_status: 'pending',
+            llm_model: null,
+            llm_api_key_configured: false,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    render(<App />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'New organization? Add your organization' }))
+    fireEvent.change(screen.getByLabelText('Organization name'), { target: { value: 'New Org' } })
+    fireEvent.change(screen.getByLabelText('Admin email'), {
+      target: { value: 'neworg@example.com' },
+    })
+    fireEvent.change(screen.getByLabelText('Password'), {
+      target: { value: 'super-secret-password' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Add organization' }))
+
+    expect(
+      await screen.findByRole('heading', { name: 'Organization pending approval' }),
+    ).toBeInTheDocument()
+    expect(screen.getByText(/is pending for super admin approval/i)).toBeInTheDocument()
+    const registerCall = fetchMock.mock.calls.find(
+      ([url, options]) =>
+        String(url).endsWith('/auth/admin/register') && options?.method === 'POST',
+    )
+    expect(registerCall).toBeTruthy()
+    expect(JSON.parse(registerCall[1].body)).toEqual({
+      organization_name: 'New Org',
+      email: 'neworg@example.com',
+      password: 'super-secret-password',
+    })
+  })
 })

@@ -16,6 +16,40 @@ const INTERVIEW_STATUS_LABELS = {
   interview_started: 'Interview started',
   interview_completed: 'Interview completed',
 }
+const DIFFICULTY_LABELS = {
+  0: 'Introduction',
+  1: 'Easy',
+  2: 'Medium',
+  3: 'Hard',
+  4: 'Difficult',
+}
+const ORG_APPROVAL_LABELS = {
+  pending: 'Pending approval',
+  approved: 'Approved',
+  rejected: 'Rejected',
+}
+
+function formatDifficultyLabel(difficulty) {
+  return DIFFICULTY_LABELS[difficulty] || `Level ${difficulty}`
+}
+
+function formatQuestionScore(item) {
+  if (item.difficulty === 0 || item.max_score === null) return 'Not scored'
+  if (typeof item.score === 'number') {
+    const maxScore =
+      typeof item.max_score === 'number' ? item.max_score : item.difficulty <= 2 ? 20 : 30
+    return `${item.score.toFixed(1)} / ${maxScore}`
+  }
+  return 'Pending'
+}
+
+function formatQuestionJustification(item) {
+  if (item.justification) return item.justification
+  if (item.difficulty === 0 || item.max_score === null) {
+    return 'Introduction question is not scored.'
+  }
+  return 'No justification available.'
+}
 
 /**
  * @typedef {object} EditDraft
@@ -939,31 +973,60 @@ function CandidateInterview({ token, interviewId, candidateName, onSignOut }) {
               : 'Your interview ended before all questions were completed.'}
           </p>
           {report && (
-            <div className="candidate-report-summary" aria-label="Interview report summary">
-              <div>
-                <span>Interview score</span>
-                <strong>
-                  {typeof report.total_score === 'number'
-                    ? report.total_score.toFixed(1)
-                    : 'Pending'}
-                </strong>
+            <>
+              <div className="candidate-report-summary" aria-label="Interview report summary">
+                <div>
+                  <span>Interview score</span>
+                  <strong>
+                    {typeof report.total_score === 'number'
+                      ? `${report.total_score.toFixed(1)} / 100`
+                      : 'Pending'}
+                  </strong>
+                </div>
+                <div>
+                  <span>Resume score</span>
+                  <strong>
+                    {typeof report.resume_score === 'number'
+                      ? `${report.resume_score.toFixed(1)}%`
+                      : 'Pending'}
+                  </strong>
+                </div>
+                <div>
+                  <span>Questions</span>
+                  <strong>{report.questions.length}</strong>
+                </div>
+                <button
+                  className="secondary"
+                  type="button"
+                  onClick={() => void downloadReportPdf()}
+                >
+                  Download PDF report
+                </button>
               </div>
-              <div>
-                <span>Resume score</span>
-                <strong>
-                  {typeof report.resume_score === 'number'
-                    ? `${report.resume_score.toFixed(1)}%`
-                    : 'Pending'}
-                </strong>
-              </div>
-              <div>
-                <span>Questions</span>
-                <strong>{report.questions.length}</strong>
-              </div>
-              <button className="secondary" type="button" onClick={() => void downloadReportPdf()}>
-                Download PDF report
-              </button>
-            </div>
+              {report.questions.length > 0 && (
+                <div className="report-question-list candidate-report-questions">
+                  {report.questions.map((item, index) => (
+                    <article className="report-question" key={item.question_id}>
+                      <header>
+                        <strong>
+                          {index + 1}. {item.skill} · {formatDifficultyLabel(item.difficulty)}
+                        </strong>
+                        <span>{formatQuestionScore(item)}</span>
+                      </header>
+                      <p>
+                        <b>Question:</b> {item.question_text}
+                      </p>
+                      <p>
+                        <b>Answer:</b> {item.answer_text || 'No answer submitted'}
+                      </p>
+                      <p>
+                        <b>Justification:</b> {formatQuestionJustification(item)}
+                      </p>
+                    </article>
+                  ))}
+                </div>
+              )}
+            </>
           )}
           {recordingStatus === 'error' && (
             <button
@@ -1057,6 +1120,36 @@ function SuperAdminDashboard({ token, onSignOut }) {
     }
   }
 
+  async function updateOrganizationApproval(admin, action) {
+    setBusy(true)
+    setError('')
+    setMessage('')
+    try {
+      await request(`/admin/organizations/${admin.organization_id}/${action}`, {
+        method: 'POST',
+      })
+      setMessage(
+        action === 'approve'
+          ? `${admin.organization_name} approved.`
+          : `${admin.organization_name} rejected.`,
+      )
+      await loadAdmins()
+    } catch (requestError) {
+      setError(requestError.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const orderedAdmins = useMemo(() => {
+    const order = { pending: 0, approved: 1, rejected: 2 }
+    return [...admins].sort((left, right) => {
+      const leftRank = order[left.organization_approval_status || 'approved'] ?? 1
+      const rightRank = order[right.organization_approval_status || 'approved'] ?? 1
+      return leftRank - rightRank
+    })
+  }, [admins])
+
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -1146,19 +1239,53 @@ function SuperAdminDashboard({ token, onSignOut }) {
               <span className="count">{admins.length}</span>
             </div>
             <div className="list">
-              {admins.map((admin) => (
-                <article className="list-item" key={admin.id}>
-                  <div className="list-item-heading">
-                    <strong>{admin.organization_name}</strong>
-                    <span className="status">
-                      {admin.llm_api_key_configured ? 'LLM ready' : 'LLM setup needed'}
-                    </span>
-                  </div>
-                  <p>{admin.email}</p>
-                  <small>{admin.llm_model || 'No model configured'}</small>
-                </article>
-              ))}
-              {!admins.length && <p className="empty">No tenant admins have been created.</p>}
+              {orderedAdmins.map((admin) => {
+                const approvalStatus = admin.organization_approval_status || 'approved'
+                return (
+                  <article className="list-item" key={admin.id}>
+                    <div className="list-item-heading">
+                      <strong>{admin.organization_name}</strong>
+                      <div className="status-group">
+                        <span className={`status approval-${approvalStatus}`}>
+                          {ORG_APPROVAL_LABELS[approvalStatus] || approvalStatus}
+                        </span>
+                        {approvalStatus === 'approved' && (
+                          <span className="status">
+                            {admin.llm_api_key_configured ? 'LLM ready' : 'LLM setup needed'}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <p>{admin.email}</p>
+                    <small>{admin.llm_model || 'No model configured'}</small>
+                    {approvalStatus !== 'approved' && (
+                      <div className="approval-actions">
+                        <button
+                          className="primary"
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void updateOrganizationApproval(admin, 'approve')}
+                        >
+                          Approve
+                        </button>
+                        {approvalStatus === 'pending' && (
+                          <button
+                            className="action-button danger"
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void updateOrganizationApproval(admin, 'reject')}
+                          >
+                            Reject
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </article>
+                )
+              })}
+              {!orderedAdmins.length && (
+                <p className="empty">No tenant admins have been created.</p>
+              )}
             </div>
           </section>
         </div>
@@ -1183,6 +1310,11 @@ function App() {
   )
   const [authMode, setAuthMode] = useState(() => (inviteInterviewId ? 'candidate' : 'admin'))
   const [login, setLogin] = useState({ email: '', password: '' })
+  const [organizationRegister, setOrganizationRegister] = useState({
+    organization_name: '',
+    email: '',
+    password: '',
+  })
   const [candidateJoin, setCandidateJoin] = useState({
     interview_id: inviteInterviewId,
     password: '',
@@ -1295,6 +1427,35 @@ function App() {
       localStorage.setItem('admin_token', body.access_token)
       setAdminProfile(null)
       setToken(body.access_token)
+    } catch (requestError) {
+      showToast('error', requestError.message)
+    } finally {
+      setLoadingTask('')
+      setLoadingTarget('')
+    }
+  }
+
+  async function registerOrganization(event) {
+    event.preventDefault()
+    setToast(null)
+    setLoadingTask('Registering organization')
+    setLoadingTarget('register')
+    try {
+      const body = await api('/auth/admin/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          organization_name: organizationRegister.organization_name.trim(),
+          email: organizationRegister.email.trim(),
+          password: organizationRegister.password,
+        }),
+      })
+      localStorage.setItem('admin_token', body.access_token)
+      setOrganizationRegister({ organization_name: '', email: '', password: '' })
+      setAdminProfile(null)
+      setAuthMode('admin')
+      setToken(body.access_token)
+      showToast('success', 'Organization submitted. Pending super admin approval.')
     } catch (requestError) {
       showToast('error', requestError.message)
     } finally {
@@ -1474,30 +1635,67 @@ function App() {
     }
   }, [api, headers])
 
+  const refreshAdminProfile = useCallback(async () => {
+    if (!token || candidateToken) return
+    try {
+      const profile = await api('/auth/admin/me', { headers })
+      setAdminProfile(profile)
+      setOrganizationModel(profile.llm_model || '')
+    } catch (requestError) {
+      showToast('error', requestError.message)
+    }
+  }, [api, candidateToken, headers, token])
+
+  const isOrganizationApproved =
+    !adminProfile?.organization_approval_status ||
+    adminProfile.organization_approval_status === 'approved'
+
   useEffect(() => {
-    if (token && adminProfile && !candidateToken && !adminProfile.is_super_admin) {
+    if (
+      token &&
+      adminProfile &&
+      !candidateToken &&
+      !adminProfile.is_super_admin &&
+      isOrganizationApproved
+    ) {
       void loadEvents()
       void loadSupportedLLMModels()
     }
-  }, [adminProfile, candidateToken, loadEvents, loadSupportedLLMModels, token])
+  }, [
+    adminProfile,
+    candidateToken,
+    isOrganizationApproved,
+    loadEvents,
+    loadSupportedLLMModels,
+    token,
+  ])
 
   useEffect(() => {
     if (
       token &&
       adminProfile &&
       !adminProfile.is_super_admin &&
+      isOrganizationApproved &&
       !candidateToken &&
       selectedEventId
     ) {
       void loadEventDetails(selectedEventId)
     }
-  }, [adminProfile, candidateToken, loadEventDetails, selectedEventId, token])
+  }, [
+    adminProfile,
+    candidateToken,
+    isOrganizationApproved,
+    loadEventDetails,
+    selectedEventId,
+    token,
+  ])
 
   useEffect(() => {
     if (
       token &&
       adminProfile &&
       !adminProfile.is_super_admin &&
+      isOrganizationApproved &&
       !candidateToken &&
       selectedEventId
     ) {
@@ -1506,6 +1704,7 @@ function App() {
   }, [
     adminProfile,
     candidateToken,
+    isOrganizationApproved,
     loadPastInterviews,
     pastInterviewSubEventId,
     selectedEventId,
@@ -1898,15 +2097,31 @@ function App() {
       <main className="login-page">
         <section className="login-card">
           <div className="brand-mark">AI</div>
-          <p className="eyebrow">{authMode === 'admin' ? 'Admin portal' : 'Candidate portal'}</p>
+          <p className="eyebrow">
+            {authMode === 'admin'
+              ? 'Admin portal'
+              : authMode === 'register'
+                ? 'Add organization'
+                : 'Candidate portal'}
+          </p>
           <h1>AI Interview Portal</h1>
           <p className="muted">
             {authMode === 'admin'
               ? 'Sign in to manage events and candidates.'
-              : 'Join your interview using the interview ID and password provided to you.'}
+              : authMode === 'register'
+                ? 'Register your organization. Access begins once the super admin approves it.'
+                : 'Join your interview using the interview ID and password provided to you.'}
           </p>
           <Toast toast={toast} onDismiss={() => setToast(null)} />
-          <form onSubmit={authMode === 'admin' ? loginAdmin : joinCandidate}>
+          <form
+            onSubmit={
+              authMode === 'admin'
+                ? loginAdmin
+                : authMode === 'register'
+                  ? registerOrganization
+                  : joinCandidate
+            }
+          >
             {authMode === 'admin' ? (
               <>
                 <label>
@@ -1924,6 +2139,52 @@ function App() {
                     type="password"
                     value={login.password}
                     onChange={(event) => setLogin({ ...login, password: event.target.value })}
+                    required
+                  />
+                </label>
+              </>
+            ) : authMode === 'register' ? (
+              <>
+                <label>
+                  Organization name
+                  <input
+                    value={organizationRegister.organization_name}
+                    onChange={(event) =>
+                      setOrganizationRegister({
+                        ...organizationRegister,
+                        organization_name: event.target.value,
+                      })
+                    }
+                    required
+                  />
+                </label>
+                <label>
+                  Admin email
+                  <input
+                    type="email"
+                    value={organizationRegister.email}
+                    onChange={(event) =>
+                      setOrganizationRegister({
+                        ...organizationRegister,
+                        email: event.target.value,
+                      })
+                    }
+                    required
+                  />
+                </label>
+                <label>
+                  Password
+                  <input
+                    type="password"
+                    value={organizationRegister.password}
+                    onChange={(event) =>
+                      setOrganizationRegister({
+                        ...organizationRegister,
+                        password: event.target.value,
+                      })
+                    }
+                    minLength={12}
+                    autoComplete="new-password"
                     required
                   />
                 </label>
@@ -1962,28 +2223,77 @@ function App() {
               </>
             )}
             <button className="primary" type="submit" disabled={pendingRequests > 0}>
-              {loadingTarget === 'login' || loadingTarget === 'candidate-join' ? (
+              {loadingTarget === 'login' ||
+              loadingTarget === 'register' ||
+              loadingTarget === 'candidate-join' ? (
                 <span className="button-loader">
                   <span className="loading-spinner" />
-                  {authMode === 'admin' ? 'Signing in…' : 'Joining…'}
+                  {authMode === 'admin'
+                    ? 'Signing in…'
+                    : authMode === 'register'
+                      ? 'Submitting…'
+                      : 'Joining…'}
                 </span>
               ) : authMode === 'admin' ? (
                 'Sign in'
+              ) : authMode === 'register' ? (
+                'Add organization'
               ) : (
                 'Join interview'
               )}
             </button>
           </form>
-          <button
-            className="portal-switch"
-            type="button"
-            onClick={() => {
-              setAuthMode(authMode === 'admin' ? 'candidate' : 'admin')
-              setToast(null)
-            }}
-          >
-            {authMode === 'admin' ? 'Candidate? Join an interview' : 'Admin? Sign in here'}
-          </button>
+          <div className="portal-switch-group">
+            {authMode === 'admin' ? (
+              <>
+                <button
+                  className="portal-switch"
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('register')
+                    setToast(null)
+                  }}
+                >
+                  New organization? Add your organization
+                </button>
+                <button
+                  className="portal-switch"
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('candidate')
+                    setToast(null)
+                  }}
+                >
+                  Candidate? Join an interview
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  className="portal-switch"
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('admin')
+                    setToast(null)
+                  }}
+                >
+                  Admin? Sign in here
+                </button>
+                {authMode === 'register' && (
+                  <button
+                    className="portal-switch"
+                    type="button"
+                    onClick={() => {
+                      setAuthMode('candidate')
+                      setToast(null)
+                    }}
+                  >
+                    Candidate? Join an interview
+                  </button>
+                )}
+              </>
+            )}
+          </div>
         </section>
       </main>
     )
@@ -2001,6 +2311,45 @@ function App() {
 
   if (adminProfile.is_super_admin) {
     return <SuperAdminDashboard token={token} onSignOut={logout} />
+  }
+
+  if (!isOrganizationApproved) {
+    const isRejected = adminProfile.organization_approval_status === 'rejected'
+    return (
+      <main className="login-page">
+        <section className="login-card">
+          <div className="brand-mark">AI</div>
+          <p className="eyebrow">Organization status</p>
+          <h1>
+            {isRejected ? 'Organization registration rejected' : 'Organization pending approval'}
+          </h1>
+          <span className={`status approval-${adminProfile.organization_approval_status}`}>
+            {ORG_APPROVAL_LABELS[adminProfile.organization_approval_status] ||
+              adminProfile.organization_approval_status}
+          </span>
+          <p className="muted" style={{ marginTop: 16 }}>
+            <strong>{adminProfile.organization_name}</strong> ({adminProfile.email}){' '}
+            {isRejected
+              ? 'was not approved by the super admin. Please contact the administrator for help.'
+              : 'is pending for super admin approval. Once approved, you will be able to sign in and configure your workspace.'}
+          </p>
+          <Toast toast={toast} onDismiss={() => setToast(null)} />
+          <div className="approval-actions" style={{ marginTop: 24 }}>
+            <button
+              className="primary"
+              type="button"
+              disabled={pendingRequests > 0}
+              onClick={() => void refreshAdminProfile()}
+            >
+              Check status
+            </button>
+            <button className="secondary" type="button" onClick={logout}>
+              Sign out
+            </button>
+          </div>
+        </section>
+      </main>
+    )
   }
 
   return (
@@ -2903,7 +3252,7 @@ function App() {
                   <span>Interview score</span>
                   <strong>
                     {typeof reportPreview.report.total_score === 'number'
-                      ? reportPreview.report.total_score.toFixed(1)
+                      ? `${reportPreview.report.total_score.toFixed(1)} / 100`
                       : 'Pending'}
                   </strong>
                 </div>
@@ -2917,11 +3266,9 @@ function App() {
                   <article className="report-question" key={item.question_id}>
                     <header>
                       <strong>
-                        {index + 1}. {item.skill} · Level {item.difficulty}
+                        {index + 1}. {item.skill} · {formatDifficultyLabel(item.difficulty)}
                       </strong>
-                      <span>
-                        {typeof item.score === 'number' ? item.score.toFixed(1) : 'Pending'}
-                      </span>
+                      <span>{formatQuestionScore(item)}</span>
                     </header>
                     <p>
                       <b>Question:</b> {item.question_text}
@@ -2929,11 +3276,9 @@ function App() {
                     <p>
                       <b>Answer:</b> {item.answer_text || 'No answer submitted'}
                     </p>
-                    {item.justification && (
-                      <p>
-                        <b>Justification:</b> {item.justification}
-                      </p>
-                    )}
+                    <p>
+                      <b>Justification:</b> {formatQuestionJustification(item)}
+                    </p>
                   </article>
                 ))}
               </div>
