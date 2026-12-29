@@ -23,6 +23,20 @@ const DIFFICULTY_LABELS = {
   3: 'Hard',
   4: 'Difficult',
 }
+const QUESTION_DURATION_SECONDS = {
+  0: 60,
+  1: 60,
+  2: 60,
+  3: 90,
+  4: 120,
+}
+
+function questionDurationSeconds(question) {
+  if (typeof question?.duration_seconds === 'number' && question.duration_seconds > 0) {
+    return question.duration_seconds
+  }
+  return QUESTION_DURATION_SECONDS[question?.difficulty] ?? 60
+}
 const ORG_APPROVAL_LABELS = {
   pending: 'Pending approval',
   approved: 'Approved',
@@ -290,24 +304,28 @@ function CandidateInterview({ token, interviewId, candidateName, onSignOut }) {
       await video.play()
 
       const canvas = document.createElement('canvas')
-      canvas.width = 160
-      canvas.height = 90
+      canvas.width = 320
+      canvas.height = 180
       const context = canvas.getContext('2d')
       if (!context) throw new Error('Could not initialize the low-bandwidth video recorder.')
+      context.imageSmoothingEnabled = true
+      context.imageSmoothingQuality = 'high'
       context.drawImage(video, 0, 0, canvas.width, canvas.height)
       recordingStream = canvas.captureStream(1)
       const audioTrack = cameraStream.getAudioTracks()[0]
       if (!audioTrack) throw new Error('Microphone access is required to record the interview.')
       recordingStream.addTrack(audioTrack)
 
-      const mimeType = ['video/webm;codecs=vp8,opus', 'video/webm'].find((type) =>
-        MediaRecorder.isTypeSupported(type),
-      )
+      const mimeType = [
+        'video/webm;codecs=vp9,opus',
+        'video/webm;codecs=vp8,opus',
+        'video/webm',
+      ].find((type) => MediaRecorder.isTypeSupported(type))
       if (!mimeType) throw new Error('This browser does not support WebM video recording.')
 
       const recorder = new MediaRecorder(recordingStream, {
         mimeType,
-        videoBitsPerSecond: 5000,
+        videoBitsPerSecond: 28000,
         audioBitsPerSecond: 12000,
       })
       recordingChunksRef.current = []
@@ -417,7 +435,7 @@ function CandidateInterview({ token, interviewId, candidateName, onSignOut }) {
       setRemainingSeconds(
         nextQuestion.deadline_at
           ? Math.max(0, Math.ceil((Date.parse(nextQuestion.deadline_at) - Date.now()) / 1000))
-          : 60,
+          : questionDurationSeconds(nextQuestion),
       )
       setPhase('interview')
     },
@@ -951,7 +969,7 @@ function CandidateInterview({ token, interviewId, candidateName, onSignOut }) {
                     <p className="history-question">{item.question_text}</p>
                     <p className={item.answer_text ? 'history-answer' : 'history-unanswered'}>
                       {item.answer_text ||
-                        (item.time_taken >= 60
+                        (item.time_taken >= questionDurationSeconds(item)
                           ? 'No answer submitted (time expired).'
                           : 'Awaiting your answer.')}
                     </p>

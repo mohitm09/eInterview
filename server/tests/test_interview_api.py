@@ -693,3 +693,41 @@ def test_early_finish_divides_weighted_skill_scores_by_skill_count():
         30.0,
         30.0,
     ]
+
+
+def test_question_timer_duration_scales_with_difficulty():
+    intro = start_interview()["question"]
+    assert intro["duration_seconds"] == 60
+    intro_timer = client.post(
+        f"/interviews/{interview_id}/questions/{intro['id']}/start-timer",
+        headers=candidate_headers,
+    )
+    assert intro_timer.status_code == 200
+    assert intro_timer.json()["duration_seconds"] == 60
+    assert submit_answer(intro["id"], text="Intro answer.").status_code == 200
+
+    for expected_difficulty, expected_seconds in (
+        (1, 60),
+        (2, 60),
+        (3, 90),
+        (4, 120),
+    ):
+        question = client.get(
+            f"/interviews/{interview_id}/next-question",
+            headers=candidate_headers,
+        ).json()
+        assert question["difficulty"] == expected_difficulty
+        assert question["duration_seconds"] == expected_seconds
+        timer = client.post(
+            f"/interviews/{interview_id}/questions/{question['id']}/start-timer",
+            headers=candidate_headers,
+        )
+        assert timer.status_code == 200
+        assert timer.json()["duration_seconds"] == expected_seconds
+        assert (
+            submit_answer(
+                question["id"],
+                text=f"Detailed answer for level {expected_difficulty}.",
+            ).status_code
+            == 200
+        )

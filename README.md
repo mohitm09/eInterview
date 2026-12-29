@@ -4,6 +4,22 @@ An AI-assisted interview platform for event setup, candidate resume screening, a
 
 See the [build plan](./ai_interview_portal_plan.md) for the MVP scope and schedule.
 
+## Walkthrough
+
+A quick end-to-end tour of how the portal works across all roles:
+
+1. **Register an organization (optional):** On the landing screen, click **New organization? Add your organization**, enter the organization name, admin email, and password (12+ characters). New organizations start in **Pending approval** status until the super admin approves them.
+2. **Super admin approval:** Sign in as `admin@einterview.com` to review pending organizations on the **Admin accounts** screen. Click **Approve** (or **Reject**), or create pre-approved tenant admins directly.
+3. **Configure Groq LLM settings:** Sign in as the approved tenant admin, select a supported model from the **Model** dropdown, and paste your own **Groq API key**. On save, the API verifies the key and model availability against `{LITELLM_URL}/models` before encrypting the key with `LLM_CREDENTIAL_ENCRYPTION_KEY`.
+4. **Create events, roles, and candidates:** Create an event, add sub-event roles with job descriptions, and add or assign candidates.
+5. **Upload resumes & shortlist:** Upload each candidate's PDF or DOCX resume (up to 10 MB). The backend extracts skills, computes deterministic resume-to-JD similarity scores (0–100), optionally auto-assigns the best-matching role, and shortlists candidates scoring **≥ 60%**.
+6. **Run the candidate interview:** Share the password-protected interview link with shortlisted candidates. After consenting to camera/microphone recording, the candidate completes **21 questions**:
+   - **1 introduction question** — unscored (60s)
+   - **5 skills × 4 difficulty levels** — **Easy** (20 pts, 60s), **Medium** (20 pts, 60s), **Hard** (30 pts, 90s), **Difficult** (30 pts, 120s)
+   - Questions are read aloud before their server-enforced timer starts, and candidates can dictate answers via speech recognition.
+   - Final interview score = **sum of weighted skill scores ÷ number of skills** (out of **100**).
+7. **Review reports & recordings:** Both candidates (on completion) and admins (in the past-interviews dashboard) can view the report with per-question scores (`score / max_score`), **detailed justifications**, and download the PDF report. Admins can also play back the private Supabase recording or refresh an interview to allow a retake.
+
 ## Stack
 
 - **Web:** React, Vite
@@ -90,13 +106,16 @@ GitHub Actions runs these checks for pushes and pull requests. The backend test 
 ## Authentication
 
 - `POST /auth/admin/login` accepts `{ "email": "...", "password": "..." }`
+- `POST /auth/admin/register` accepts `{ "organization_name": "...", "email": "...", "password": "..." }` and creates a new organization in `pending` approval status
 - `POST /auth/candidate/join` accepts `{ "interview_id": "...", "password": "..." }`
-- Both endpoints return a bearer access token
-- `admin@einterview.com` is the super admin and can create tenant admins with `POST /admin/admins`
+- All auth endpoints return a bearer access token
+- `admin@einterview.com` is the super admin and can create pre-approved tenant admins with `POST /admin/admins`, or approve/reject self-registered organizations with `POST /admin/organizations/{org_id}/approve` and `POST /admin/organizations/{org_id}/reject`
+- Pending or rejected organizations can sign in to view their status via `GET /auth/admin/me`, but all tenant endpoints return `403` until approved
 - Each tenant admin receives a separate organization; the database enforces one admin per organization
-- `GET /auth/admin/me` requires an admin token and indicates whether it is the super admin
+- `GET /auth/admin/me` requires an admin token and includes `is_super_admin` and `organization_approval_status`
 - `GET /auth/candidate/me` requires a candidate token
-- `GET/PUT /admin/llm-settings` lets a tenant admin set their organization model and API key; the API key is encrypted at rest and never returned
+- `GET /admin/llm-settings/models` returns the supported Groq model list for the dropdown
+- `GET/PUT /admin/llm-settings` lets an approved tenant admin set their organization model and Groq API key; `PUT` verifies the key and model against `{LITELLM_URL}/models` before encrypting and storing the key (never returned by the API)
 
 Set `JWT_SECRET` and optionally `JWT_EXPIRATION_MINUTES` before starting the API. The development fallback is not suitable outside local testing.
 
@@ -130,7 +149,20 @@ Resume files are stored in a private Supabase Storage bucket. Configure
 `GET /candidates/{assignment_id}/resume/download`.
 Interview recordings use the same private bucket and the `recordings` folder by
 default; set `SUPABASE_RECORDING_PREFIX` to change it. Candidates must consent to
-recording, and uploads are limited to 10 MiB.
+recording. The live preview uses `640×360` at `24–30 fps`, while the uploaded
+recording is downscaled to `320×180` at `1 fps` (VP9/Opus preferred, fallback
+VP8/Opus, `28 kbps` video / `12 kbps` audio) and capped at 10 MiB.
+
+## Interview scoring and timing
+
+- **Introduction (`difficulty = 0`):** unscored, **60s** timer.
+- **Skill questions (`5 skills × 4 levels = 20`):** each skill totals **100** points:
+  - **Easy (Level 1):** 20 points, **60s** (1 min)
+  - **Medium (Level 2):** 20 points, **60s** (1 min)
+  - **Hard (Level 3):** 30 points, **90s** (1.5 min)
+  - **Difficult (Level 4):** 30 points, **120s** (2 min)
+- **Final score:** sum of scored skill questions divided by the number of planned skills (out of **100**), including when a candidate finishes early.
+- **Reports:** candidate completion view, admin report modal, and downloadable PDF include per-question difficulty labels, `score / max_score` (or `Not scored` for the introduction), and detailed evaluator justifications.
 
 ## Resume scoring
 
@@ -153,6 +185,6 @@ recording, and uploads are limited to 10 MiB.
 - GitHub Actions checks for linting, formatting, type checking, backend tests, coverage, and frontend build
 - Admin React shell for event setup, sub-events, candidate creation, and resume uploads
 
-Admin authentication, isolated admin organizations, per-organization LLM settings, event and candidate management, resume processing and scoring, the interview state machine with answer scoring, candidate join/rules/timed interview UI, report cards/PDFs, and the past-interviews dashboard are implemented. Shortlisted candidate rows display password-protected links until the interview starts, provide admin-only recording playback, and allow admins to refresh an interview.
+Admin authentication, self-service organization registration with super-admin approval, isolated admin organizations, per-organization Groq LLM settings with credential/model verification, event and candidate management, resume processing and scoring, the interview state machine with weighted per-difficulty scoring and timers, candidate join/rules/timed interview UI, report cards/PDFs with justifications, and the past-interviews dashboard are implemented. Shortlisted candidate rows display password-protected links until the interview starts, provide admin-only recording playback, and allow admins to refresh an interview.
 
 See [deployment_plan.md](./deployment_plan.md) for the deployment sequence and free-tier hosting setup.
