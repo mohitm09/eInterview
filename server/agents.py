@@ -331,13 +331,20 @@ class QuestionGenerator:
             headers["Authorization"] = f"Bearer {api_key}"
 
         label = self.DIFFICULTY_LABELS[difficulty]
+        answer_seconds = duration_seconds_for_difficulty(difficulty, skill)
         avoided_texts = list(existing_texts)
         avoided_embeddings = list(existing_embeddings)
         last_error: Exception | None = None
         for attempt in range(self.MAX_GENERATION_ATTEMPTS):
             prompt = (
                 "Generate exactly one original interview question as JSON. "
-                "The candidate will answer it aloud in about one minute. "
+                f"The candidate will answer it aloud in about {answer_seconds} seconds. "
+                "The question MUST be theoretical, conceptual, or situation/scenario-based "
+                "so it can be answered purely by speaking. "
+                "Do NOT ask coding questions (no writing code, pseudocode, syntax, queries, "
+                "regex, or debugging code snippets). "
+                "Do NOT ask calculation-based questions (no math, arithmetic, formula "
+                "evaluation, derivations, or numeric computation problems). "
                 "Make it specific to the skill and difficulty, natural to speak, "
                 "and distinct in scenario and wording from every question listed. "
                 "Do not include an answer, introduction, numbering, or extra prose.\n"
@@ -373,7 +380,10 @@ class QuestionGenerator:
                                 "role": "system",
                                 "content": (
                                     "You are an experienced interviewer. Create original, "
-                                    "role-relevant interview questions and return only the "
+                                    "role-relevant interview questions that are strictly "
+                                    "theoretical, conceptual, or situation-based and can be "
+                                    "answered verbally. Never generate coding or "
+                                    "calculation-based questions. Return only the "
                                     "requested JSON object."
                                 ),
                             },

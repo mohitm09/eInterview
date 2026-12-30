@@ -119,6 +119,14 @@ def test_question_generator_uses_llm_and_retries_duplicate_questions(monkeypatch
     assert generated.difficulty == 1
     assert len(requests) == 2
     assert requests[0][1]["json"]["temperature"] > 0
+    system_prompt = requests[0][1]["json"]["messages"][0]["content"].lower()
+    user_prompt = requests[0][1]["json"]["messages"][1]["content"].lower()
+    assert "theoretical" in user_prompt
+    assert "conceptual" in user_prompt
+    assert "situation" in user_prompt
+    assert "never generate coding or calculation-based questions" in system_prompt
+    assert "do not ask coding questions" in user_prompt
+    assert "do not ask calculation-based questions" in user_prompt
     assert existing_question in requests[0][1]["json"]["messages"][1]["content"]
     assert existing_question in requests[1][1]["json"]["messages"][1]["content"]
 
